@@ -83,7 +83,7 @@ jobs:
           pip install cryptography
           cd tests
           g++ -std=c++17 -O2 -pthread -DAJK_WITH_TLS -o ajk_cli ajk_cli.cpp ../core/*.cpp -lssl -lcrypto
-          g++ -std=c++17 -O2 -o crypto_test crypto_test.cpp ../core/crypto.cpp
+          g++ -std=c++17 -O2 -o crypto_test crypto_test.cpp ../core/crypto.cpp -lcrypto
           python3 crypto_vectors.py | ./crypto_test
           python3 integration_test.py tls
           python3 payload_test.py
