@@ -14,6 +14,8 @@ public:
     // On success traffic through the adapter has been tested end to end.
     bool start(std::shared_ptr<ajk::Client> client, int socksPort, const std::string& exeDir, std::string& err);
     void stop();
+    // UDP for games: tun2socks keeps a quiet UDP session for 3 min (default 1 min cut long pauses in a match)
+    void setUdpGaming(bool on) { udpGaming_ = on; }
     // The PC moved to another network: re-create the server's bypass routes through the CURRENT real gateway / adapter.
     // Before, they stayed on the old one, so the tunnel's own traffic had no way out until the user reconnected.
     void refreshRoutes();
@@ -25,4 +27,5 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> d_;
+    bool udpGaming_ = true;
 };

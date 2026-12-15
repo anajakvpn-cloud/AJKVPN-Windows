@@ -345,7 +345,8 @@ bool TunSession::start(std::shared_ptr<ajk::Client> client, int socksPort, const
     STARTUPINFOW si{}; si.cb = sizeof si; si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
     si.hStdOutput = log; si.hStdError = log;
     PROCESS_INFORMATION pi{};
-    std::string cmd = "\"" + exeDir + "\\tun2socks.exe\" -device tun://" + kTunName + " -proxy socks5://127.0.0.1:" + std::to_string(socksPort) + " -loglevel info";
+    std::string cmd = "\"" + exeDir + "\\tun2socks.exe\" -device tun://" + kTunName + " -proxy socks5://127.0.0.1:" + std::to_string(socksPort) + " -loglevel info"
+                      + (udpGaming_ ? " -udp-timeout 3m" : "");
     std::wstring wc = W(cmd), wdir = W(exeDir);
     BOOL ok = CreateProcessW(nullptr, &wc[0], nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, wdir.c_str(), &si, &pi);
     if (log != INVALID_HANDLE_VALUE) CloseHandle(log);

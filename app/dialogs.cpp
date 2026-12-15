@@ -379,6 +379,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent) {
     int ccSel = 1;
     for (int i = 0; i < 5; i++) if (kCcOrder[i] == st.settings.congestion) ccSel = i;
     auto* cc = new ChoiceRow("Congestion control", ccOpts, ccSel);
+    auto* udp = new ToggleSwitch("UDP: games, voice calls and QUIC through the VPN"); udp->setChecked(st.settings.udp);
     auto* bypass = new QLineEdit(st.settings.bypass);
     connect(tun, &QCheckBox::toggled, this, [sys](bool on) { if (on) sys->setChecked(false); sys->setEnabled(!on); });     // TUN replaces the system proxy
     if (tun->isChecked()) { sys->setChecked(false); sys->setEnabled(false); }
@@ -388,6 +389,9 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent) {
     root->addWidget(tun); root->addWidget(mkLabel("With TUN mode on, the Windows system proxy stays off: every app goes through the tunnel.", "muted")); root->addWidget(sys); root->addWidget(field("Addresses that skip the proxy", bypass));
     root->addWidget(cc);
     { auto* note = mkLabel("BBR v2 / v3 need a server kernel that has them; otherwise the server uses BBR.", "muted"); note->setStyleSheet("font-size: 8.5pt;"); root->addWidget(note); }
+    root->addWidget(udp);
+    { auto* note = mkLabel("Off: only DNS goes over UDP; games and calls that need UDP stop working. Games need TUN mode (they ignore the system proxy).", "muted");
+      note->setWordWrap(true); note->setStyleSheet("font-size: 8.5pt;"); root->addWidget(note); }
     root->addWidget(boot); root->addWidget(mini); root->addWidget(tray); root->addWidget(autoc);
     auto* bt = new QHBoxLayout; bt->addStretch(); auto* cancel = mkBtn("Cancel"); auto* ok = mkBtn("Save", "primary"); bt->addWidget(cancel); bt->addWidget(ok); root->addLayout(bt);
     connect(cancel, &QPushButton::clicked, this, &QDialog::reject);
@@ -396,7 +400,9 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent) {
         s.settings.localPort = port->value(); s.settings.tunMode = tun->isChecked(); s.settings.setSystemProxy = !s.settings.tunMode && sys->isChecked(); s.settings.startWithWindows = boot->isChecked();
         s.settings.startMinimized = mini->isChecked(); s.settings.closeToTray = tray->isChecked(); s.settings.autoConnect = autoc->isChecked();
         s.settings.congestion = kCcOrder[std::clamp(cc->selected(), 0, 4)]; s.settings.bypass = bypass->text().trimmed();
-        s.settings.mux = false; s.settings.quic = false;   // no mux, QUIC refused (like the Android app)
+        s.settings.mux = false;                            // no mux (one tunnel per connection)
+        s.settings.udp = udp->isChecked(); s.settings.quic = s.settings.udp;   // UDP on: QUIC (UDP 443) goes through too
+        VpnController::instance().applyUdp(s.settings.udp);   // connected: takes effect at once
         SysProxy::setStartWithWindows(s.settings.startWithWindows, QApplication::applicationFilePath());
         s.save(); accept();
     });

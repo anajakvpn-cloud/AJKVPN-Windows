@@ -72,6 +72,8 @@ static const Pair kKhmer[] = {
     {"Another app or web page wants to add VPN servers or a subscription to AJK VPN. Only continue if you trust the source.", "App ឬ Website ផ្សេង ចង់បន្ថែម Server ឬ Subscription ចូល AJK VPN។ បន្តតែពេលអ្នកទុកចិត្តប៉ុណ្ណោះ។"},
     {"Add a server first", "សូមបន្ថែម Server ជាមុន"},
     {"Total %s", "សរុប %s"},
+    {"UDP: games, voice calls and QUIC through the VPN", "UDP: ហ្គេម ការហៅជាសំឡេង និង QUIC តាម VPN"},
+    {"Off: only DNS goes over UDP; games and calls that need UDP stop working. Games need TUN mode (they ignore the system proxy).", "បិទ: មានតែ DNS ប្រើ UDP; ហ្គេម និងការហៅដែលត្រូវការ UDP នឹងមិនដំណើរការ។ ហ្គេមត្រូវការ TUN mode (វាមិនប្រើ system proxy)។"},
     {"Group %s created", "បានបង្កើត Group %s"},
     {"Servers cannot be added to a subscription folder", "មិនអាចបន្ថែម Server ចូល Subscription បានទេ"},
     {"1 server moved to %s", "បានផ្លាស់ 1 Server ទៅ %s"},

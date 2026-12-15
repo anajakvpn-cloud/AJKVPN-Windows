@@ -99,3 +99,8 @@ jobs:
           python3 crypto_vectors.py | ./crypto_test
           python3 integration_test.py tls
           python3 payload_test.py
+          # UDP for games through the local proxy (SOCKS5 UDP -> AJK UDP), and the UDP switch
+          g++ -std=c++17 -O2 -pthread -DAJK_WITH_TLS -o udp_test udp_test.cpp ../core/*.cpp -lssl -lcrypto
+          python3 mock_server.py 18080 > /tmp/mock.log 2>&1 &
+          sleep 2
+          ./udp_test "ajk://test-secret@127.0.0.1:18080?type=ws&security=none&path=%2Fajk"

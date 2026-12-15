@@ -32,7 +32,8 @@ struct AppSettings {
     int congestion = 1;              // 0 server default, 1 BBR, 2 CUBIC, 3 BBR v2, 4 BBR v3
     bool mux = false;                // AJK-MUX (XTCP / XUDP): off, every app connection gets its own tunnel
     int muxSessions = 4;             // parallel mux tunnels: 2, 4 or 8
-    bool quic = false;               // QUIC (UDP 443) through the tunnel instead of dropping it
+    bool quic = false;               // QUIC (UDP 443) through the tunnel instead of dropping it (follows udp)
+    bool udp = true;                 // UDP through the VPN: games, voice calls, QUIC. Off = DNS only
     QString bypass = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.2*;172.30.*;172.31.*;192.168.*;<local>";
 };
 

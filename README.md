@@ -24,6 +24,19 @@ dialogs = the phone's bottom sheets, card grid, tray icon).
 | Developer docs (About -> Developer docs), same API as the phone | done, `docs/sub.php` has the PHP example |
 | Full-device capture (TUN mode, Settings → "TUN mode") | reworked in 1.2.0, see below. TCP + UDP (AJK and VLESS; UDP 443 dropped; ICMP not tunnelled). Needs administrator; the app asks for UAC itself. Untested on Windows |
 
+## Build fix: "libssl-4-x64.dll was not found"
+- GitHub now installs OpenSSL 4 (libssl-4-x64.dll), but packaging copied the first libssl-*-x64.dll it found, which
+  could be an old 3.x copy. build-windows.ps1 now reads AJKVPN.exe's imports (dumpbin), copies exactly those OpenSSL
+  DLLs, and fails the build if any DLL the exe needs is not in the package - a broken installer is never produced.
+
+## UDP for games (Settings > "UDP: games, voice calls and QUIC through the VPN", on by default)
+- On: every UDP packet goes through the server - games, voice / video calls, and QUIC (UDP 443) too. AJK, VLESS and
+  VMess servers (SOCKS5 servers cannot carry UDP). Games need TUN mode: they ignore the Windows system proxy.
+- Tuned for games: up to 512 UDP flows at once (was 128), flows idle for 3 min are closed (no pile-up over a long
+  session), and in TUN mode a quiet UDP session is kept for 3 min (tun2socks' 1 min default cut pauses in a match).
+- Off: only DNS goes over UDP. Changing the switch while connected takes effect at once.
+- tests/udp_test.cpp: SOCKS5 UDP -> AJK UDP -> echo, and the switch (also run on GitHub; mock_server.py speaks AJK UDP).
+
 ## 1.3.4 - tray icon shows the VPN state
 - The tray icon (next to the clock) gets a dot: green connected, amber connecting, red error; plain logo when off.
 - Tooltip: state, time connected and server (it was cut off at Windows' 127-character limit).

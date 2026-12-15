@@ -123,12 +123,14 @@ void VpnController::connectTo(const QString& id) {
     setState(Connecting);
     ajk::Profile prof = e->profile;
     int cc = Store::instance().settings.congestion, port = Store::instance().settings.localPort;
-    bool mux = false, quic = false;    // no mux (one tunnel per connection), QUIC refused so apps use TCP
+    // no mux (one tunnel per connection). UDP switch on (default): games, calls and QUIC go through; off: DNS only
+    const bool udp = Store::instance().settings.udp;
+    bool mux = false, quic = udp;
     int muxN = Store::instance().settings.muxSessions;
     QPointer<VpnController> self(this);
     QString exeDir = QCoreApplication::applicationDirPath().replace('/', '\\');
     std::atomic<int>* current = &attempt_;              // the controller is a process-wide singleton
-    std::thread([self, attempt, id, prof, cc, port, wantTun, exeDir, mux, muxN, quic, before, current]() {
+    std::thread([self, attempt, id, prof, cc, port, wantTun, exeDir, mux, muxN, quic, udp, before, current]() {
         QString err; std::shared_ptr<ajk::LocalProxy> lp; std::shared_ptr<TunSession> tun; std::shared_ptr<ajk::Client> client;
         if (before.valid()) before.wait();             // the old server's port / TUN adapter / VDNS tunnel are released
         if (current->load() != attempt) return;        // clicked another server meanwhile
@@ -143,6 +145,7 @@ void VpnController::connectTo(const QString& id) {
             g.lock();
             if (current->load() != attempt) return;
             lp = std::make_shared<ajk::LocalProxy>();
+            lp->setUdp(udp);
             lp->setAllowQuic(quic);                            // QUIC / HTTP3 through the tunnel instead of dropping it
             std::string e2;
             bool ok = lp->start(client, port, e2);
@@ -154,6 +157,7 @@ void VpnController::connectTo(const QString& id) {
             if (!ok) { err = QString::fromStdString(e2); lp.reset(); }
             else if (wantTun) {
                 tun = std::make_shared<TunSession>();
+                tun->setUdpGaming(udp);
                 if (!tun->start(client, lp->port(), exeDir.toStdString(), e2)) { err = QString::fromStdString(e2); tun.reset(); lp->stop(); lp.reset(); }
             }
         } catch (const std::exception& ex) { err = ex.what(); if (lp) lp->stop(); lp.reset(); }
@@ -190,6 +194,10 @@ void VpnController::disconnectNow() {
     activeId_.clear();
     setState(Idle);
     if (was) emit message("Disconnected");
+}
+
+void VpnController::applyUdp(bool on) {
+    if (proxy_) { proxy_->setUdp(on); proxy_->setAllowQuic(on); }
 }
 
 void VpnController::teardownAsync(std::shared_ptr<TunSession> t, std::shared_ptr<ajk::LocalProxy> p, std::shared_ptr<ajk::Client> c, bool vdns) {

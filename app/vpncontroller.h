@@ -64,6 +64,9 @@ private:
     // window on a server switch). Each teardown waits for the one before; a new connect waits for the last one, so the
     // local port and the TUN adapter are free before the next server takes them.
     std::shared_future<void> lastTeardown_;
+public:
+    void applyUdp(bool on);                                // UDP switch changed while connected
+private:
     void teardownAsync(std::shared_ptr<TunSession> t, std::shared_ptr<ajk::LocalProxy> p, std::shared_ptr<ajk::Client> c, bool vdns);
     QQueue<QString> pingQueue_;
     int pingRunning_ = 0;

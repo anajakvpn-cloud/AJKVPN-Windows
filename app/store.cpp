@@ -98,7 +98,7 @@ void Store::load() {
     settings.autoConnect = st["auto"].toBool(false); settings.startWithWindows = st["boot"].toBool(false);
     settings.tunMode = st["tun"].toBool(true); settings.congestion = st["cc"].toInt(1); if (settings.congestion < 0 || settings.congestion > 4) settings.congestion = 1; settings.bypass = st["bypass"].toString(settings.bypass);
     // Mux and QUIC are no longer offered (like the Android app): old saved values are ignored
-    settings.mux = false; settings.muxSessions = st["muxN"].toInt(4); settings.quic = false;
+    settings.mux = false; settings.muxSessions = st["muxN"].toInt(4); settings.quic = false; settings.udp = st["udp"].toBool(true);
     if (settings.muxSessions != 2 && settings.muxSessions != 4 && settings.muxSessions != 8) settings.muxSessions = 4;
     if (fresh) { settings.tunMode = true; settings.setSystemProxy = false; save(); }
     if (settings.tunMode) settings.setSystemProxy = false;           // TUN and the system proxy are never on together
@@ -115,7 +115,7 @@ void Store::save() {
     o["groups"] = ga; o["subs"] = sa; o["servers"] = va; o["selected"] = selectedId; o["curGroup"] = currentGroup;
     o["settings"] = QJsonObject{{"port", settings.localPort}, {"sysproxy", settings.setSystemProxy}, {"minimized", settings.startMinimized}, {"tray", settings.closeToTray},
                                 {"auto", settings.autoConnect}, {"boot", settings.startWithWindows}, {"tun", settings.tunMode}, {"cc", settings.congestion}, {"bypass", settings.bypass},
-                                {"mux", settings.mux}, {"muxN", settings.muxSessions}, {"quic", settings.quic}};
+                                {"mux", settings.mux}, {"muxN", settings.muxSessions}, {"quic", settings.quic}, {"udp", settings.udp}};
     QSaveFile f(storePath());
     if (f.open(QIODevice::WriteOnly)) { f.write(seal(QJsonDocument(o).toJson(QJsonDocument::Compact))); f.commit(); }
 }

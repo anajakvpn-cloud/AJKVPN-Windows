@@ -66,11 +66,55 @@ if ($Win7) {
     if (-not $qtVer) { throw "Cannot tell the Qt version of $QtDir" }
     & "$PSScriptRoot\patch-qt-win7.ps1" -Dist $dist -QtVersion $qtVer
 }
-# OpenSSL 3.x ships libssl-3-x64.dll, 4.x ships libssl-4-x64.dll: copy whichever version was linked (bin\ first, never tests\)
-foreach ($pat in "libssl-*-x64.dll", "libcrypto-*-x64.dll") {
-    $src = Get-ChildItem -Path $OpenSSLDir -Recurse -Filter $pat | Where-Object { $_.FullName -notmatch "\\tests\\" } | Sort-Object { $_.FullName -notmatch "\\bin\\" } | Select-Object -First 1
-    if (-not $src) { throw "$pat not found under $OpenSSLDir" }
-    Copy-Item $src.FullName $dist
+# OpenSSL DLLs: copy exactly the ones AJKVPN.exe was linked against (libssl-3-x64.dll for OpenSSL 3, libssl-4-x64.dll
+# for OpenSSL 4 ...). Before, the first libssl-*-x64.dll found was copied: with OpenSSL 4 that could be an old 3.x copy,
+# and the app would not start ("libssl-4-x64.dll was not found").
+$exePath = Join-Path $dist "AJKVPN.exe"
+$dumpbin = Get-Command dumpbin.exe -ErrorAction SilentlyContinue
+function Get-Imports($file) {
+    (& $dumpbin.Source /nologo /dependents $file) | ForEach-Object { if ($_ -match '^\s+(\S+\.dll)\s*$') { $Matches[1] } }
+}
+function Find-Dll($name) {
+    $hit = Get-ChildItem -Path $OpenSSLDir -Recurse -Filter $name -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch "\\tests\\" } |
+           Sort-Object { $_.FullName -notmatch "\\bin\\" } | Select-Object -First 1
+    if ($hit) { return $hit.FullName }
+    foreach ($d in "$env:WINDIR\System32", "$env:WINDIR\SysWOW64\..\System32") { if (Test-Path "$d\$name") { return "$d\$name" } }
+    return $null
+}
+if ($dumpbin) {
+    $sslDlls = @(Get-Imports $exePath | Where-Object { $_ -match '^lib(ssl|crypto)-.*\.dll$' })
+    # libssl itself imports libcrypto: follow it
+    foreach ($d in @($sslDlls)) { $p = Find-Dll $d; if ($p) { $sslDlls += @(Get-Imports $p | Where-Object { $_ -match '^lib(ssl|crypto)-.*\.dll$' }) } }
+    $sslDlls = $sslDlls | Sort-Object -Unique
+    if (-not $sslDlls) { throw "AJKVPN.exe imports no libssl / libcrypto DLL (static OpenSSL?)" }
+    foreach ($d in $sslDlls) {
+        $p = Find-Dll $d
+        if (-not $p) { throw "$d (linked by AJKVPN.exe) not found under $OpenSSLDir or System32" }
+        Copy-Item $p $dist -Force
+        Write-Host "OpenSSL: $d <- $p"
+    }
+    # every DLL the exe needs must now be in the package or be part of Windows
+    $missing = @()
+    foreach ($d in (Get-Imports $exePath)) {
+        if ($d -match '^(api-ms-|ext-ms-)') { continue }
+        if (Test-Path (Join-Path $dist $d)) { continue }
+        if (Test-Path "$env:WINDIR\System32\$d") {
+            # Windows' own DLLs are fine; OpenSSL / Qt must ship with the app (the VC++ runtime comes from vc_redist)
+            if ($d -match '^(lib(ssl|crypto)|Qt6)') { $missing += "$d (only in this build PC's System32)" }
+            continue
+        }
+        $missing += $d
+    }
+    if ($missing) { throw "AJKVPN.exe would not start, missing next to it: $($missing -join ', ')" }
+    Write-Host "DLL check OK: $((Get-Imports $exePath) -join ', ')"
+} else {
+    # no dumpbin (plain PowerShell, no MSVC environment): the old way, newest OpenSSL major first
+    foreach ($pat in "libssl-*-x64.dll", "libcrypto-*-x64.dll") {
+        $src = Get-ChildItem -Path $OpenSSLDir -Recurse -Filter $pat | Where-Object { $_.FullName -notmatch "\\tests\\" } |
+               Sort-Object @{ Expression = { $_.FullName -notmatch "\\bin\\" } }, @{ Expression = { $_.Name }; Descending = $true } | Select-Object -First 1
+        if (-not $src) { throw "$pat not found under $OpenSSLDir" }
+        Copy-Item $src.FullName $dist
+    }
 }
 Compress-Archive -Path "$dist\*" -DestinationPath (Join-Path $root "dist\AJKVPN-portable$sfx.zip") -Force
 Write-Host "Portable zip: dist\AJKVPN-portable$sfx.zip"

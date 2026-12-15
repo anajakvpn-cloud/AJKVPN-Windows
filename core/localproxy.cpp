@@ -1,4 +1,5 @@
 #include "localproxy.h"
+#include <chrono>
 #include <cstring>
 #include <map>
 
@@ -81,8 +82,10 @@ void LocalProxy::relay(SockPtr c, TunnelPtr t) {
 static bool readN(ISock& s, uint8_t* b, size_t n) { return s.readFully(b, n); }
 
 namespace {
+int64_t nowMs() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 struct Flow {
     std::mutex m; TunnelPtr t; std::vector<Bytes> pending; std::atomic<bool> dead{false}; std::thread th;
+    std::atomic<int64_t> last{nowMs()};                         // last packet either way (idle flows are closed)
     void stop() { { std::lock_guard<std::mutex> g(m); dead = true; if (t) t->close(); } if (th.joinable()) th.join(); }
 };
 }
@@ -99,13 +102,26 @@ void LocalProxy::udpAssociate(SockPtr c) {
         std::map<Bytes, std::shared_ptr<Flow>> flows;          // key = SOCKS5 UDP header (one per destination)
         Bytes buf(65536);
         long n;
+        int64_t sweep = nowMs();
         while (running_ && (n = u->recv(buf.data(), buf.size(), 500)) >= 0) {
+            // every 5 s: drop finished flows and ones idle for 3 min (a game keeps its flow busy; a closed page does not)
+            if (nowMs() - sweep > 5000) {
+                sweep = nowMs();
+                for (auto it = flows.begin(); it != flows.end();) {
+                    if (it->second->dead || sweep - it->second->last > 180000) { it->second->stop(); it = flows.erase(it); }
+                    else ++it;
+                }
+            }
+            if (n == 0) continue;                              // recv timeout tick
             if (n < 10 || buf[2] != 0) continue;
             size_t alen = buf[3] == 1 ? 4 : buf[3] == 4 ? 16 : buf[3] == 3 ? 1 + (size_t)buf[4] : 0;
             size_t off = 4 + alen + 2;
             if (!alen || (size_t)n <= off || (size_t)n - off > 16384) continue;
             int dport = buf[off - 2] << 8 | buf[off - 1];
-            if (dport == 443 && !allowQuic_) continue;         // drop QUIC so browsers stay on TCP (unless QUIC is allowed)
+            if (dport != 53) {                                 // DNS always goes through
+                if (!udpOn_) continue;                         // UDP switched off: games / calls / QUIC dropped
+                if (dport == 443 && !allowQuic_) continue;     // drop QUIC so browsers stay on TCP (unless QUIC is allowed)
+            }
             std::string host;
             if (buf[3] == 3) host.assign(buf.begin() + 5, buf.begin() + 4 + alen);
             else if (buf[3] == 1) host = std::to_string(buf[4]) + "." + std::to_string(buf[5]) + "." + std::to_string(buf[6]) + "." + std::to_string(buf[7]);
@@ -114,7 +130,7 @@ void LocalProxy::udpAssociate(SockPtr c) {
             auto it = flows.find(key);
             if (it != flows.end() && it->second->dead) { it->second->stop(); flows.erase(it); it = flows.end(); }
             if (it == flows.end()) {
-                if (flows.size() >= 128) continue;
+                if (flows.size() >= 512) continue;
                 auto f = std::make_shared<Flow>();
                 f->pending.push_back(data);
                 flows[key] = f;
@@ -126,6 +142,7 @@ void LocalProxy::udpAssociate(SockPtr c) {
                             if (f->dead) { t->close(); return; }
                             f->t = t;
                             for (auto& d : f->pending) { t->send(d.data(), d.size()); up_ += d.size(); }
+                            f->last = nowMs();
                             f->pending.clear();
                         }
                         Bytes in;
@@ -133,6 +150,7 @@ void LocalProxy::udpAssociate(SockPtr c) {
                             Bytes out(key);
                             out.insert(out.end(), in.begin(), in.end());
                             u->send(out.data(), out.size()); down_ += in.size();
+                            f->last = nowMs();
                         }
                     } catch (const std::exception& e) { if (!f->dead && onError) onError(e.what()); }
                     f->dead = true;
@@ -142,7 +160,7 @@ void LocalProxy::udpAssociate(SockPtr c) {
             auto& f = it->second;
             std::lock_guard<std::mutex> g(f->m);
             if (!f->t) { if (f->pending.size() < 32) f->pending.push_back(data); continue; }
-            try { f->t->send(data.data(), data.size()); up_ += data.size(); } catch (...) { f->dead = true; f->t->close(); }
+            try { f->t->send(data.data(), data.size()); up_ += data.size(); f->last = nowMs(); } catch (...) { f->dead = true; f->t->close(); }
         }
         for (auto& kv : flows) kv.second->stop();
     });

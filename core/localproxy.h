@@ -25,6 +25,8 @@ public:
     std::function<void(const std::string&)> onError;     // called from worker threads
     // QUIC / HTTP3 (UDP 443) through the tunnel (XUDP over mux) instead of dropping it so browsers use TCP
     void setAllowQuic(bool on) { allowQuic_ = on; }
+    // UDP through the tunnel (games, voice calls, QUIC). Off: only DNS (port 53); other UDP is dropped.
+    void setUdp(bool on) { udpOn_ = on; }
     // Network changed: every running connection rides on a tunnel socket of the OLD path that is dead but would only fail after
     // minutes. Close them now so the apps reconnect at once over the new network.
     void resetFlows();
@@ -35,6 +37,7 @@ private:
     std::atomic<uint64_t> up_{0}, down_{0};
     std::atomic<int> active_{0};
     std::atomic<bool> allowQuic_{false};
+    std::atomic<bool> udpOn_{true};
     std::mutex liveMu_;
     std::set<TunnelPtr> live_;
     std::set<SockPtr> socks_;                      // app connections being served (closed by stop())

@@ -53,12 +53,32 @@ async def handle(r, w):
                 ws.write(s2c.encrypt(nonce(tn[0]), struct.pack(">H", len(p)), None)); tn[0] += 1
                 ws.write(s2c.encrypt(nonce(tn[0]), p, None)); tn[0] += 1
         cmd = await recv()
-        assert cmd[0] == 1 and cmd[1] == 1
+        assert cmd[0] == 1 and cmd[1] in (1, 2)
         atyp = cmd[2]
         if atyp == 1: host = ".".join(map(str, cmd[3:7])); o = 7
         elif atyp == 3: host = cmd[4:4 + cmd[3]].decode(); o = 4 + cmd[3]
         else: raise ValueError
         port = struct.unpack(">H", cmd[o:o + 2])[0]
+        if cmd[1] == 2:                       # UDP: one frame = one datagram
+            loop = asyncio.get_running_loop()
+            q = asyncio.Queue()
+            class P(asyncio.DatagramProtocol):
+                def datagram_received(self, data, addr): q.put_nowait(data)
+            try: tr, _ = await loop.create_datagram_endpoint(P, remote_addr=(host, port))
+            except Exception: send(b"\x01"); await w.drain(); return
+            send(b"\x00"); await w.drain()
+            async def uup():
+                while True:
+                    d = await recv()
+                    if d is None: return
+                    tr.sendto(d)
+            async def udown():
+                while True:
+                    d = await q.get(); send(d); await w.drain()
+            t2 = asyncio.ensure_future(udown())
+            try: await uup()
+            finally: t2.cancel(); tr.close()
+            return
         try: br, bw = await asyncio.open_connection(host, port)
         except Exception: send(b"\x01"); await w.drain(); return
         send(b"\x00"); await w.drain()
