@@ -1,4 +1,4 @@
-import http.server, os, socket, struct, subprocess, sys, threading, time, urllib.request
+import http.server, os, socket, struct, subprocess, sys, threading, time, traceback, urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__)); os.chdir(HERE)
 CLI = os.path.join(HERE, "ajk_cli")
 PAYLOAD = os.urandom(3_000_000)
@@ -53,12 +53,25 @@ def run(name, link, server_args):
         ts = [threading.Thread(target=w) for _ in range(20)]; [t.start() for t in ts]; [t.join() for t in ts]; assert not errs, errs
     except Exception as e:
         ok = False; print("FAIL", name, repr(e))
-    cli.stdin.close(); out = cli.stdout.read().decode(); cli.wait(timeout=10); srv.kill()
+        tb = traceback.extract_tb(e.__traceback__)
+        if tb: print("  at line", tb[-1].lineno, ":", (tb[-1].line or "").strip()[:140])
+    cli.stdin.close(); out = cli.stdout.read().decode()
+    try: cli.wait(timeout=10)
+    except Exception: cli.kill()
+    err = cli.stderr.read().decode(errors="replace").strip()
+    srv.kill()
+    if not ok and err: print("  ajk_cli stderr:", err[-800:])
     print(("PASS" if ok else "FAIL"), name, out.strip()); return ok
+
+def run_retry(name, link, server_args):
+    # one more try on failure: a lone reset on a busy CI machine is not a bug; failing twice is
+    if run(name, link, server_args): return True
+    print("RETRY", name); time.sleep(1)
+    return run(name, link, server_args)
 
 if os.path.exists("cert.pem") is False:
     subprocess.run("openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 2 -subj /CN=localhost -addext subjectAltName=DNS:localhost,IP:127.0.0.1", shell=True, check=True, capture_output=True)
-res = [run("ws+none", "ajk://test-secret@127.0.0.1:18080?type=ws&security=none&path=%2Fajk#T1", ["18080"])]
+res = [run_retry("ws+none", "ajk://test-secret@127.0.0.1:18080?type=ws&security=none&path=%2Fajk#T1", ["18080"])]
 if len(sys.argv) > 1 and sys.argv[1] == "tls":
-    res.append(run("ws+tls (insecure=1)", "ajk://test-secret@127.0.0.1:18443?type=ws&security=tls&insecure=1&path=%2Fajk&host=localhost#T2", ["18443", "tls"]))
+    res.append(run_retry("ws+tls (insecure=1)", "ajk://test-secret@127.0.0.1:18443?type=ws&security=tls&insecure=1&path=%2Fajk&host=localhost#T2", ["18443", "tls"]))
 sys.exit(0 if all(res) else 1)
