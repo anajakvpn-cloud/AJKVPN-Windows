@@ -38,14 +38,26 @@ jobs:
       - name: Install OpenSSL and Inno Setup
         shell: pwsh
         run: |
-          choco install openssl --version=3.3.2 -y --no-progress
+          # current OpenSSL 3 full package (headers + libs + DLLs); a failed install stops here with its own error
+          choco install openssl -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "choco install openssl failed ($LASTEXITCODE)" }
           choco install innosetup -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "choco install innosetup failed ($LASTEXITCODE)" }
+          $cands = @("C:\Program Files\OpenSSL-Win64", "C:\Program Files\OpenSSL", "C:\OpenSSL-Win64", "C:\Program Files\FireDaemon OpenSSL 3")
+          $dir = $cands | Where-Object { Test-Path "$_\include\openssl\ssl.h" } | Select-Object -First 1
+          if (-not $dir) {
+            $h = Get-ChildItem "C:\Program Files" -Recurse -Filter ssl.h -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match "\\include\\openssl\\ssl\.h$" } | Select-Object -First 1
+            if ($h) { $dir = $h.Directory.Parent.Parent.FullName }
+          }
+          if (-not $dir) { throw "OpenSSL headers not found after install" }
+          Write-Host "OpenSSL: $dir"
+          "OPENSSL_DIR=$dir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Build, deploy, package (${{ matrix.tag }})
         shell: pwsh
         run: |
           $extra = @{}
           if ("${{ matrix.win7 }}" -eq "true") { $extra["Win7"] = $true }
-          ./scripts/build-windows.ps1 -QtDir "$env:QT_ROOT_DIR" -OpenSSLDir "C:\Program Files\OpenSSL-Win64" -Tag "${{ matrix.tag }}" @extra
+          ./scripts/build-windows.ps1 -QtDir "$env:QT_ROOT_DIR" -OpenSSLDir "$env:OPENSSL_DIR" -Tag "${{ matrix.tag }}" @extra
       - uses: actions/upload-artifact@v4
         with:
           name: AJKVPN-Windows-${{ matrix.tag }}
