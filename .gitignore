@@ -1,0 +1,9 @@
+build/
+dist/
+tests/ajk_cli
+tests/crypto_test
+tests/*.pem
+third_party/
+out/
+.vs/
+/$d

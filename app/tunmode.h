@@ -1,0 +1,28 @@
+// Full-device "TUN mode": Wintun adapter + tun2socks -> local SOCKS5 -> AJK tunnel, plus a DNS forwarder (UDP DNS from
+// Windows -> TCP DNS through the AJK tunnel; AAAA answered empty so apps stay on IPv4) and bypass routes for the server.
+// Windows only; on other platforms start() fails with a clear message. Qt-free so it can run on worker threads.
+#pragma once
+#include "../core/ajk.h"
+#include <memory>
+#include <string>
+
+class TunSession {
+public:
+    TunSession();
+    ~TunSession();
+    // Blocking (call from a worker thread). Needs administrator rights, tun2socks.exe and wintun.dll in exeDir.
+    // On success traffic through the adapter has been tested end to end.
+    bool start(std::shared_ptr<ajk::Client> client, int socksPort, const std::string& exeDir, std::string& err);
+    void stop();
+    // The PC moved to another network: re-create the server's bypass routes through the CURRENT real gateway / adapter.
+    // Before, they stayed on the old one, so the tunnel's own traffic had no way out until the user reconnected.
+    void refreshRoutes();
+    static bool isAdmin();
+    static bool relaunchAsAdmin(const std::string& args = "--elevated --connect");   // UAC prompt; true if the elevated copy was started
+    static bool filesPresent(const std::string& exeDir, std::string& missing);
+    // After a crash: remove the bypass routes and the tun2socks.exe a previous run left behind (needs administrator).
+    static void cleanupStale();
+private:
+    struct Impl;
+    std::unique_ptr<Impl> d_;
+};

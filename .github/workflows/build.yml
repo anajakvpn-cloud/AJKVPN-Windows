@@ -1,0 +1,89 @@
+name: Build Windows installer
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Create a GitHub release with both installers"
+        type: boolean
+        default: false
+permissions:
+  contents: write
+jobs:
+  windows:
+    # Two installers from the same code:
+    #   win10 -> AJKVPN-Setup-<ver>-win10.exe  Windows 10 / 11 (official Qt)
+    #   win7  -> AJKVPN-Setup-<ver>-win7.exe   Windows 7 SP1 / 8 / 8.1 / 10 / 11 (Qt DLLs swapped for the
+    #            Windows 7/8 build of the same Qt version by scripts/patch-qt-win7.ps1, crystalidea/qt6windows7)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tag: win10
+            win7: false
+          - tag: win7
+            win7: true
+    name: windows (${{ matrix.tag }})
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'   # 6.8.3 has a Windows 7/8 build (qt6windows7); the win10 variant uses the official DLLs
+          host: windows
+          target: desktop
+          arch: win64_msvc2022_64
+          cache: true
+      - name: Install OpenSSL and Inno Setup
+        shell: pwsh
+        run: |
+          choco install openssl --version=3.3.2 -y --no-progress
+          choco install innosetup -y --no-progress
+      - name: Build, deploy, package (${{ matrix.tag }})
+        shell: pwsh
+        run: |
+          $extra = @{}
+          if ("${{ matrix.win7 }}" -eq "true") { $extra["Win7"] = $true }
+          ./scripts/build-windows.ps1 -QtDir "$env:QT_ROOT_DIR" -OpenSSLDir "C:\Program Files\OpenSSL-Win64" -Tag "${{ matrix.tag }}" @extra
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AJKVPN-Windows-${{ matrix.tag }}
+          path: |
+            dist/AJKVPN-Setup-*.exe
+            dist/AJKVPN-portable*.zip
+          if-no-files-found: error
+
+  release:
+    # Actions > Build Windows installer > Run workflow with "release" ticked: both installers on one GitHub release
+    if: github.event_name == 'workflow_dispatch' && inputs.release
+    needs: windows
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V=$(grep -oP 'project\(AJKVPN VERSION \K[0-9.]+' CMakeLists.txt)
+          gh release create "v$V-${{ github.run_number }}" out/* --title "AJKVPN Windows $V" \
+            --notes "AJKVPN-Setup-$V-win10.exe: Windows 10 / 11. AJKVPN-Setup-$V-win7.exe: Windows 7 SP1 / 8 / 8.1 (also runs on 10 / 11)." || true
+
+  linux-core-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Core protocol tests (mock AJK server)
+        run: |
+          sudo apt-get update && sudo apt-get install -y libssl-dev
+          pip install cryptography
+          cd tests
+          g++ -std=c++17 -O2 -pthread -DAJK_WITH_TLS -o ajk_cli ajk_cli.cpp ../core/*.cpp -lssl -lcrypto
+          g++ -std=c++17 -O2 -o crypto_test crypto_test.cpp ../core/crypto.cpp
+          python3 crypto_vectors.py | ./crypto_test
+          python3 integration_test.py tls
+          python3 payload_test.py
