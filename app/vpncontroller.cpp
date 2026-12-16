@@ -5,6 +5,18 @@
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QNetworkInterface>
+#include <QDir>
+#include <QFile>
+#include <QTextStream>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+#include <netioapi.h>
+#endif
 #include <QMetaObject>
 #include <QPointer>
 #include <algorithm>
@@ -31,16 +43,29 @@ VpnController::VpnController() {
     // sends far more and is never cut.
     connect(&netTimer_, &QTimer::timeout, this, [this] {
         if (state_ != Connected) { wdUp_ = wdDown_ = -1; wdSince_ = 0; return; }
+        // Only the adapter that carries the internet traffic counts (its default route outside the VPN adapter). Before,
+        // every adapter did: a virtual one (Wi-Fi Direct, Hyper-V / WSL, VirtualBox, Bluetooth, another VPN) coming or going
+        // reset every connection - a game's UDP flow too ("no internet" / Roblox error 277 after a few minutes).
+        // A new signature must last 2 checks (6 s), and offline -> back on the SAME network resets nothing.
         QString sig = networkSignature();
-        if (sig != netSig_) {
-            bool first = netSig_.isEmpty();
-            netSig_ = sig;
-            if (!first && !sig.isEmpty()) { wdSince_ = 0; networkChanged(); return; }
+        if (sig.isEmpty()) { pendSig_.clear(); pendN_ = 0; }                 // offline: keep the last network, wait
+        else if (netSig_.isEmpty()) { netSig_ = sig; pendN_ = 0; }          // first look after connecting
+        else if (sig == netSig_) { pendSig_.clear(); pendN_ = 0; }
+        else {
+            if (sig != pendSig_) { pendSig_ = sig; pendN_ = 0; }
+            if (++pendN_ >= 2) {
+                logNet("network changed: [" + netSig_ + "] -> [" + sig + "]");
+                netSig_ = sig; pendSig_.clear(); pendN_ = 0;
+                wdSince_ = 0; networkChanged(); return;
+            }
         }
         qint64 up = (qint64)bytesUp(), down = (qint64)bytesDown(), now = QDateTime::currentMSecsSinceEpoch();
         if (wdDown_ >= 0 && down == wdDown_ && up > wdUp_) {
             if (!wdSince_) { wdSince_ = now; wdUpAt_ = wdUp_; }
-            else if (now - wdSince_ >= 15000 && up - wdUpAt_ >= 4 * 1024 && up - wdUpAt_ <= 64 * 1024) { wdSince_ = 0; networkChanged(); }
+            else if (now - wdSince_ >= 15000 && up - wdUpAt_ >= 4 * 1024 && up - wdUpAt_ <= 64 * 1024) {
+                logNet("stall: nothing received for 15 s while " + QString::number(up - wdUpAt_) + " bytes went out");
+                wdSince_ = 0; networkChanged();
+            }
         } else if (down != wdDown_) {
             wdSince_ = 0;
         }
@@ -48,8 +73,44 @@ VpnController::VpnController() {
     });
 }
 
-// Up, running, non-loopback adapters (not our own TUN adapter) with their IPv4 addresses. Empty while offline.
+// The adapter that carries the internet traffic: the best default route that is not on our TUN adapter, with its
+// gateway and IPv4 addresses. Empty while offline. Other adapters (virtual, Bluetooth, other VPNs) do not count.
 QString VpnController::networkSignature() {
+#ifdef _WIN32
+    PMIB_IPFORWARD_TABLE2 t = nullptr;
+    if (GetIpForwardTable2(AF_INET, &t) != NO_ERROR || !t) return QString();
+    NET_LUID tun{};
+    bool haveTun = ConvertInterfaceAliasToLuid(L"AJKVPN", &tun) == NO_ERROR;
+    ULONG best = ~0UL; NET_LUID luid{}; IN_ADDR gw{}; bool found = false;
+    for (ULONG i = 0; i < t->NumEntries; i++) {
+        const MIB_IPFORWARD_ROW2& r = t->Table[i];
+        if (r.DestinationPrefix.PrefixLength != 0) continue;                   // default routes only
+        if (haveTun && r.InterfaceLuid.Value == tun.Value) continue;
+        MIB_IPINTERFACE_ROW ir; InitializeIpInterfaceEntry(&ir); ir.Family = AF_INET; ir.InterfaceLuid = r.InterfaceLuid;
+        if (GetIpInterfaceEntry(&ir) != NO_ERROR || !ir.Connected) continue;
+        ULONG m = r.Metric + ir.Metric;
+        if (!found || m < best) { best = m; luid = r.InterfaceLuid; gw = r.NextHop.Ipv4.sin_addr; found = true; }
+    }
+    FreeMibTable(t);
+    if (!found) return QString();
+    char g[INET_ADDRSTRLEN] = {0};
+    inet_ntop(AF_INET, &gw, g, sizeof g);
+    QStringList a;
+    PMIB_UNICASTIPADDRESS_TABLE at = nullptr;
+    if (GetUnicastIpAddressTable(AF_INET, &at) == NO_ERROR && at) {
+        for (ULONG j = 0; j < at->NumEntries; j++) {
+            if (at->Table[j].InterfaceLuid.Value != luid.Value) continue;
+            char s[INET_ADDRSTRLEN] = {0};
+            inet_ntop(AF_INET, &at->Table[j].Address.Ipv4.sin_addr, s, sizeof s);
+            if (QString(s).startsWith("169.254.")) continue;
+            a << QString(s);
+        }
+        FreeMibTable(at);
+    }
+    if (a.isEmpty()) return QString();
+    a.sort();
+    return QString::number((qulonglong)luid.Value) + " gw " + QString(g) + " " + a.join(",");
+#else
     QStringList parts;
     for (const QNetworkInterface& i : QNetworkInterface::allInterfaces()) {
         auto f = i.flags();
@@ -60,7 +121,7 @@ QString VpnController::networkSignature() {
             QHostAddress h = e.ip();
             if (h.protocol() != QAbstractSocket::IPv4Protocol || h.isLoopback()) continue;
             QString s = h.toString();
-            if (s.startsWith("10.77.0.") || s.startsWith("169.254.")) continue;   // our TUN adapter / no DHCP yet
+            if (s.startsWith("10.77.0.") || s.startsWith("169.254.")) continue;
             a << s;
         }
         if (a.isEmpty()) continue;
@@ -69,6 +130,15 @@ QString VpnController::networkSignature() {
     }
     parts.sort();
     return parts.join(";");
+#endif
+}
+
+// Every reset of the tunnel connections, with its reason: %TEMP%\ajkvpn-net.log (kept small).
+void VpnController::logNet(const QString& line) {
+    QFile f(QDir::tempPath() + "/ajkvpn-net.log");
+    if (f.size() > 256 * 1024) f.remove();
+    if (!f.open(QIODevice::Append | QIODevice::Text)) return;
+    QTextStream(&f) << QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss") << "  " << line << "\n";
 }
 
 void VpnController::networkChanged() {
@@ -175,7 +245,7 @@ void VpnController::finishConnect(int attempt, const QString& id, std::shared_pt
     if (attempt != attempt_) { teardownAsync(tun, p, c, false); return; }   // user cancelled or switched meanwhile
     if (!p) { activeId_.clear(); setState(Error, err); emit message(err); return; }
     proxy_ = p; tun_ = tun; client_ = c;
-    netSig_ = networkSignature();
+    netSig_ = networkSignature(); pendSig_.clear(); pendN_ = 0;
     netTimer_.start();
     auto& st = Store::instance().settings;
     if (st.setSystemProxy && !tun) SysProxy::enable(QString("127.0.0.1:%1").arg(p->port()), st.bypass);

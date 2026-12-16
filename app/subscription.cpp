@@ -97,14 +97,14 @@ void SubscriptionManager::fetchRoute(const QString& urlIn_, bool insecure, const
     QUrl url(u);
     if (!url.isValid() || url.scheme() != "https") { FetchOut o; o.error = "Enter a valid https:// subscription URL (plain http:// is not allowed)"; done(o); return; }
     QNetworkRequest rq(url);
-    rq.setRawHeader("User-Agent", "AJKVPN/1.3.5 (Windows)");
+    rq.setRawHeader("User-Agent", "AJKVPN/1.3.6 (Windows)");
     rq.setRawHeader("Accept", "text/plain, */*");
     rq.setRawHeader("x-hwid", st.deviceUuid.toUtf8());
     rq.setRawHeader("x-pubkey", QByteArray::fromStdString(ajk::lock::devicePublicKey()));          // the seller's script encrypts links (ajk://L2.…) to it
     rq.setRawHeader("x-device-os", "Windows");
     rq.setRawHeader("x-device-os-version", QSysInfo::productVersion().toUtf8());
     rq.setRawHeader("x-device-model", QSysInfo::machineHostName().toUtf8());
-    rq.setRawHeader("x-app-version", "1.3.5");
+    rq.setRawHeader("x-app-version", "1.3.6");
     rq.setTransferTimeout(20000);
     rq.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
     // HTTP/1.1 only: Qt 6 uses HTTP/2 by default, and a stream reset / GOAWAY from a CDN or panel ended the download at once

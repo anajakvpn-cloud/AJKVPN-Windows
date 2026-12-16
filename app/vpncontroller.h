@@ -51,9 +51,11 @@ private:
     // network change watch: another adapter / another IPv4 address (Wi-Fi <-> LAN <-> hotspot, DHCP renew, sleep / wake)
     QTimer netTimer_;
     qint64 wdUp_ = -1, wdDown_ = -1, wdUpAt_ = 0, wdSince_ = 0;   // stall watchdog (see the constructor)
-    QString netSig_;
+    QString netSig_, pendSig_;                   // current network / a new one seen but not yet confirmed
+    int pendN_ = 0;
     qint64 lastNetReset_ = 0;
     static QString networkSignature();
+    static void logNet(const QString& line);
     void networkChanged();
     QElapsedTimer clock_;
     QTimer statsTimer_;
