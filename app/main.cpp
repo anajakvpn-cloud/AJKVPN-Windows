@@ -33,7 +33,7 @@ static void allowTaskbarMessages() {
 
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
-    app.setApplicationName("AJKVPN"); app.setOrganizationName("AJKVPN"); app.setApplicationVersion("1.3.4");
+    app.setApplicationName("AJKVPN"); app.setOrganizationName("AJKVPN"); app.setApplicationVersion("1.3.5");
     app.setQuitOnLastWindowClosed(false);
     QFont f = app.font(); f.setPointSizeF(10); app.setFont(f);
 
@@ -58,7 +58,7 @@ int main(int argc, char** argv) {
         QStringList a; a << "--elevated"; if (minimized) a << "--minimized"; if (connectNow) a << "--connect"; for (const QString& l : links) a << ("\"" + l + "\"");
         if (TunSession::relaunchAsAdmin(a.join(' ').toStdString())) return 0;
     }
-    if (Store::instance().settings.tunMode) TunSession::cleanupStale();   // routes / tun2socks left by a crashed run
+    if (Store::instance().settings.tunMode) TunSession::cleanupStale();   // routes / engine left by a crashed run
     ajk::setDevice(Store::instance().deviceUuid.toStdString(), QSysInfo::machineHostName().toStdString());
     Themes::instance();
 

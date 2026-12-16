@@ -7,6 +7,7 @@ struct TunSession::Impl {};
 TunSession::TunSession() {}
 TunSession::~TunSession() {}
 bool TunSession::start(std::shared_ptr<ajk::Client>, int, const std::string&, std::string& err) { err = "TUN mode is only available on Windows"; return false; }
+bool TunSession::startWith(bool, std::shared_ptr<ajk::Client>, int, const std::string&, std::string& err) { err = "TUN mode is only available on Windows"; return false; }
 void TunSession::stop() {}
 void TunSession::refreshRoutes() {}
 bool TunSession::isAdmin() { return false; }
@@ -174,7 +175,7 @@ bool dnsOverTunnel(ajk::Client& c, const char* ip, const std::string& q, std::st
 }
 
 // One plain HTTP request to 1.1.1.1:443 made by THIS process: it follows the routing table, so it goes
-// Wintun -> tun2socks -> local SOCKS5 -> AJK tunnel. Cloudflare answers plain HTTP on 443 with a 400 page: any bytes back = it works.
+// Wintun -> hev-socks5-tunnel (or tun2socks) -> local SOCKS5 -> AJK tunnel. Cloudflare answers plain HTTP on 443 with a 400 page: any bytes back = it works.
 bool trafficPasses(int timeoutMs) {
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == INVALID_SOCKET) return false;
@@ -280,7 +281,9 @@ bool TunSession::relaunchAsAdmin(const std::string& args) {
 
 bool TunSession::filesPresent(const std::string& dir, std::string& missing) {
     missing.clear();
-    for (const char* f : {"tun2socks.exe", "wintun.dll"}) if (!fileExists(dir + "\\" + f)) missing += std::string(missing.empty() ? "" : ", ") + f;
+    if (!fileExists(dir + "\\wintun.dll")) missing = "wintun.dll";
+    if (!fileExists(dir + "\\hev-socks5-tunnel.exe") && !fileExists(dir + "\\tun2socks.exe"))
+        missing += std::string(missing.empty() ? "" : ", ") + "hev-socks5-tunnel.exe";
     return missing.empty();
 }
 
@@ -296,10 +299,27 @@ void TunSession::cleanupStale() {
         pos = e + 1;
     }
     DeleteFileW(W(routesFile()).c_str());
+    runHidden("taskkill /F /IM hev-socks5-tunnel.exe");
     runHidden("taskkill /F /IM tun2socks.exe");
 }
 
+// hev-socks5-tunnel first (C + lwIP: lowest latency, least CPU per Mbps). If it cannot start or moves no traffic
+// (an old Windows 7 without the needed updates ...), the whole setup is redone with tun2socks when it is shipped too.
 bool TunSession::start(std::shared_ptr<ajk::Client> client, int socksPort, const std::string& exeDir, std::string& err) {
+    bool hev = fileExists(exeDir + "\\hev-socks5-tunnel.exe"), t2s = fileExists(exeDir + "\\tun2socks.exe");
+    if (hev) {
+        if (startWith(true, client, socksPort, exeDir, err)) return true;
+        if (!t2s) return false;
+        std::string hevErr = err;
+        err.clear();
+        if (startWith(false, client, socksPort, exeDir, err)) return true;
+        err = "hev-socks5-tunnel: " + hevErr + " | tun2socks: " + err;
+        return false;
+    }
+    return startWith(false, client, socksPort, exeDir, err);
+}
+
+bool TunSession::startWith(bool hev, std::shared_ptr<ajk::Client> client, int socksPort, const std::string& exeDir, std::string& err) {
     stop();
     Impl& d = *d_;
     d.client = client;
@@ -338,19 +358,54 @@ bool TunSession::start(std::shared_ptr<ajk::Client> client, int socksPort, const
     { HANDLE f = CreateFileW(W(routesFile()).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
       if (f != INVALID_HANDLE_VALUE) { DWORD n; WriteFile(f, rf.data(), (DWORD)rf.size(), &n, nullptr); CloseHandle(f); } }
 
-    // 2. tun2socks (killed automatically if this app dies: job object)
-    d.logPath = tempFile("ajkvpn-tun2socks.log");
+    // 2. the packet engine (killed automatically if this app dies: job object)
+    const std::string engine = hev ? "hev-socks5-tunnel" : "tun2socks";
+    d.logPath = tempFile(hev ? "ajkvpn-hev.log" : "ajkvpn-tun2socks.log");
     SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
     HANDLE log = CreateFileW(W(d.logPath).c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     STARTUPINFOW si{}; si.cb = sizeof si; si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
     si.hStdOutput = log; si.hStdError = log;
     PROCESS_INFORMATION pi{};
-    std::string cmd = "\"" + exeDir + "\\tun2socks.exe\" -device tun://" + kTunName + " -proxy socks5://127.0.0.1:" + std::to_string(socksPort) + " -loglevel info"
-                      + (udpGaming_ ? " -udp-timeout 3m" : "");
+    std::string cmd;
+    if (hev) {
+        // hev reads a YAML file. MTU 8500 (hev's own default): ~6x fewer packets per MB through Wintun and lwIP.
+        // 4 MB Wintun ring: no dropped packets in a burst at full line speed. SOCKS5 pipeline: greeting + CONNECT in
+        // one write, no local round trips per new connection. UDP through UDP ASSOCIATE (games, calls); a quiet UDP
+        // session lives 3 min with the gaming switch on (a pause in a match), 1 min otherwise.
+        std::string yml =
+            std::string("tunnel:\n") +
+            "  name: " + kTunName + "\n"
+            "  mtu: 8500\n"
+            "socks5:\n"
+            "  port: " + std::to_string(socksPort) + "\n"
+            "  address: 127.0.0.1\n"
+            "  udp: 'udp'\n"
+            "  pipeline: true\n"
+            "misc:\n"
+            "  task-stack-size: 86016\n"
+            "  wintun-ring-capacity: 4194304\n"
+            "  tcp-buffer-size: 262144\n"
+            "  udp-recv-buffer-size: 1048576\n"
+            "  udp-copy-buffer-nums: 32\n"
+            "  connect-timeout: 10000\n"
+            "  udp-read-write-timeout: " + std::string(udpGaming_ ? "180000" : "60000") + "\n"
+            "  log-level: warn\n";
+        std::string cfg = tempFile("ajkvpn-hev.yml");
+        HANDLE f = CreateFileW(W(cfg).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f == INVALID_HANDLE_VALUE) { err = "Cannot write " + cfg; if (log != INVALID_HANDLE_VALUE) CloseHandle(log); stop(); return false; }
+        DWORD n = 0; WriteFile(f, yml.data(), (DWORD)yml.size(), &n, nullptr); CloseHandle(f);
+        cmd = "\"" + exeDir + "\\hev-socks5-tunnel.exe\" \"" + cfg + "\"";
+    } else {
+        cmd = "\"" + exeDir + "\\tun2socks.exe\" -device tun://" + kTunName + " -proxy socks5://127.0.0.1:" + std::to_string(socksPort) + " -loglevel info"
+              // tun2socks' TCP stack (gVisor) has small default buffers: 4 MB send / receive + auto-tuning for full speed
+              + " -tcp-sndbuf 4MB -tcp-rcvbuf 4MB -tcp-auto-tuning"
+              + (udpGaming_ ? " -udp-timeout 3m" : "");
+    }
     std::wstring wc = W(cmd), wdir = W(exeDir);
-    BOOL ok = CreateProcessW(nullptr, &wc[0], nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, wdir.c_str(), &si, &pi);
+    // above normal priority: a busy PC (a game, a browser) does not delay the packets -> steadier ping
+    BOOL ok = CreateProcessW(nullptr, &wc[0], nullptr, nullptr, TRUE, CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS, nullptr, wdir.c_str(), &si, &pi);
     if (log != INVALID_HANDLE_VALUE) CloseHandle(log);
-    if (!ok) { err = "Could not start tun2socks.exe (error " + std::to_string(GetLastError()) + ")"; stop(); return false; }
+    if (!ok) { err = "Could not start " + engine + ".exe (error " + std::to_string(GetLastError()) + ")"; stop(); return false; }
     CloseHandle(pi.hThread);
     d.proc = pi.hProcess;
     d.job = CreateJobObjectW(nullptr, nullptr);
@@ -360,10 +415,10 @@ bool TunSession::start(std::shared_ptr<ajk::Client> client, int socksPort, const
         AssignProcessToJobObject(d.job, d.proc);
     }
 
-    // 3. wait for the Wintun adapter to exist AND be up (a leftover adapter of a crashed run exists but stays down until tun2socks opens it)
+    // 3. wait for the Wintun adapter to exist AND be up (a leftover adapter of a crashed run exists but stays down until the engine opens it)
     NET_LUID luid{}; NET_IFINDEX idx = 0; bool up = false;
     for (int i = 0; i < 150 && !up; i++) {
-        if (WaitForSingleObject(d.proc, 0) == WAIT_OBJECT_0) { err = "tun2socks stopped: " + tailOf(d.logPath); stop(); return false; }
+        if (WaitForSingleObject(d.proc, 0) == WAIT_OBJECT_0) { err = engine + " stopped: " + tailOf(d.logPath); stop(); return false; }
         if (ConvertInterfaceAliasToLuid(W(kTunName).c_str(), &luid) == NO_ERROR && ConvertInterfaceLuidToIndex(&luid, &idx) == NO_ERROR && idx) {
             MIB_IF_ROW2 row{}; row.InterfaceLuid = luid;
             if (GetIfEntry2(&row) == NO_ERROR && row.OperStatus == IfOperStatusUp) up = true;
@@ -407,7 +462,7 @@ bool TunSession::start(std::shared_ptr<ajk::Client> client, int socksPort, const
     bool passes = false;
     for (int i = 0; i < 2 && !passes; i++) passes = trafficPasses(9000);
     if (!passes) {
-        err = "The TUN adapter is up but no traffic passes through the tunnel. tun2socks log (" + d.logPath + "): " + tailOf(d.logPath, 500);
+        err = "The TUN adapter is up but no traffic passes through the tunnel. " + engine + " log (" + d.logPath + "): " + tailOf(d.logPath, 500);
         stop(); return false;
     }
     return true;

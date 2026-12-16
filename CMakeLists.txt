@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(AJKVPN VERSION 1.3.4 LANGUAGES CXX)
+project(AJKVPN VERSION 1.3.5 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
@@ -63,8 +63,8 @@ endif()
 target_link_libraries(AJKVPN PRIVATE ajkcore Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network ZXing::ZXing)
 if(WIN32)
     target_link_libraries(AJKVPN PRIVATE iphlpapi shell32 advapi32 crypt32)
-    # TUN mode helpers: run scripts/fetch-tun-deps.ps1 once, they are copied next to the exe on every build
-    foreach(f tun2socks.exe wintun.dll)
+    # TUN mode helpers: run scripts/fetch-tun-deps.ps1 + scripts/build-hev-windows.ps1 once, they are copied next to the exe on every build
+    foreach(f hev-socks5-tunnel.exe tun2socks.exe wintun.dll)
         if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/${f}")
             add_custom_command(TARGET AJKVPN POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 "${CMAKE_SOURCE_DIR}/third_party/${f}" "$<TARGET_FILE_DIR:AJKVPN>/${f}")

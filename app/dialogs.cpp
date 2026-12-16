@@ -361,7 +361,7 @@ SettingsDialog::SettingsDialog(QWidget* parent) : QDialog(parent) {
     auto& st = Store::instance();
     auto* port = new QSpinBox; port->setRange(1024, 65535); port->setValue(st.settings.localPort); port->setButtonSymbols(QAbstractSpinBox::NoButtons);
     auto* sys = new ToggleSwitch("Set Windows system proxy while connected"); sys->setChecked(st.settings.setSystemProxy);
-    auto* tun = new ToggleSwitch("TUN mode: tunnel the whole PC (the app runs as administrator; Wintun + tun2socks)"); tun->setChecked(st.settings.tunMode);
+    auto* tun = new ToggleSwitch("TUN mode: tunnel the whole PC (the app runs as administrator; Wintun + hev-socks5-tunnel)"); tun->setChecked(st.settings.tunMode);
     auto* boot = new ToggleSwitch("Start with Windows"); boot->setChecked(st.settings.startWithWindows);
     auto* mini = new ToggleSwitch("Start minimized to tray"); mini->setChecked(st.settings.startMinimized);
     auto* tray = new ToggleSwitch("Keep running in the tray when the window is closed"); tray->setChecked(st.settings.closeToTray);
@@ -467,7 +467,7 @@ AboutDialog::AboutDialog(QWidget* parent) : QDialog(parent) {
     setWindowTitle(L10n::t("About")); setMinimumWidth(460); setModal(true); setAttribute(Qt::WA_DeleteOnClose); polishDialog(this);
     auto* root = new QVBoxLayout(this); root->setContentsMargins(26, 24, 26, 20); root->setSpacing(10);
     root->addWidget(mkLabel("AJKVPN for Windows", "title"));
-    root->addWidget(mkLabel("Version 1.3.4 · client for the AJK protocol (ajk:// links)", "muted"));
+    root->addWidget(mkLabel("Version 1.3.5 · client for the AJK protocol (ajk:// links)", "muted"));
     root->addWidget(mkLabel("Connects through your AJK server over WS, XHTTP, DNS or DNS2 (+ TLS, + HTTP proxy/payload), as a local SOCKS5/HTTP proxy or for the whole PC (TUN mode). Locked links (ajk://L1. / ajk://L2.) and subscription locks work like on the phone. Not audited; do not rely on it where your safety depends on it.", ""));
     root->addWidget(new HwidCard(Store::instance().deviceUuid));
     auto* docs = mkBtn("Developer docs — own subscription script, device limit, expiry, expired text, lock encryption", "ghost");

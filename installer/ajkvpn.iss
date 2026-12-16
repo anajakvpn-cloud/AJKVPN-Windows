@@ -1,7 +1,7 @@
 ; Inno Setup script. Expects the deployed app folder in ..\dist\AJKVPN<Sfx> (scripts\build-windows.ps1 calls ISCC with:
-;   /DMyAppVersion=1.3.4 /DSfx=-win10   (or -win8, or empty for a plain build)
+;   /DMyAppVersion=1.3.5 /DSfx=-win10   (or -win8, or empty for a plain build)
 #ifndef MyAppVersion
-  #define MyAppVersion "1.3.4"
+  #define MyAppVersion "1.3.5"
 #endif
 #ifndef Sfx
   #define Sfx ""
@@ -72,7 +72,7 @@ Filename: "{app}\vc_redist.x64.exe"; Parameters: "/install /passive /norestart";
 Filename: "{app}\{#MyAppExe}"; Description: "Launch AJKVPN"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
-Filename: "{cmd}"; Parameters: "/C taskkill /F /IM AJKVPN.exe & taskkill /F /IM tun2socks.exe"; Flags: runhidden; RunOnceId: "StopApp"
+Filename: "{cmd}"; Parameters: "/C taskkill /F /IM AJKVPN.exe & taskkill /F /IM tun2socks.exe & taskkill /F /IM hev-socks5-tunnel.exe"; Flags: runhidden; RunOnceId: "StopApp"
 Filename: "{cmd}"; Parameters: "/C reg delete ""HKCU\Software\Microsoft\Windows\CurrentVersion\Run"" /v AJKVPN /f"; Flags: runhidden; RunOnceId: "RemoveRunKey"
 
 [Code]
@@ -88,6 +88,6 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var rc: Integer;
 begin
-  Exec(ExpandConstant('{cmd}'), '/C taskkill /F /IM AJKVPN.exe & taskkill /F /IM tun2socks.exe', '', SW_HIDE, ewWaitUntilTerminated, rc);
+  Exec(ExpandConstant('{cmd}'), '/C taskkill /F /IM AJKVPN.exe & taskkill /F /IM tun2socks.exe & taskkill /F /IM hev-socks5-tunnel.exe', '', SW_HIDE, ewWaitUntilTerminated, rc);
   Result := '';
 end;

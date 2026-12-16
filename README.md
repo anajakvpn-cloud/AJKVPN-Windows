@@ -37,6 +37,14 @@ dialogs = the phone's bottom sheets, card grid, tray icon).
 - Off: only DNS goes over UDP. Changing the switch while connected takes effect at once.
 - tests/udp_test.cpp: SOCKS5 UDP -> AJK UDP -> echo, and the switch (also run on GitHub; mock_server.py speaks AJK UDP).
 
+## 1.3.5 - hev-socks5-tunnel packet engine (TUN mode)
+- TUN mode now runs **hev-socks5-tunnel** (C + lwIP, MIT) instead of tun2socks: lower and steadier ping, less CPU per Mbps.
+  MTU 8500, 4 MB Wintun ring, SOCKS5 pipeline (no local round trips per new connection), UDP through UDP ASSOCIATE with a
+  1 MB receive buffer (games, calls), quiet UDP sessions kept 3 min with the gaming switch on. The engine runs at above
+  normal priority. Built from source in CI (`scripts\build-hev-windows.ps1`).
+- tun2socks stays as automatic fallback: if hev cannot start or moves no traffic, the setup is redone with tun2socks
+  (now with 4 MB TCP buffers + auto-tuning). Logs: `%TEMP%\ajkvpn-hev.log`, `%TEMP%\ajkvpn-tun2socks.log`.
+
 ## 1.3.4 - tray icon shows the VPN state
 - The tray icon (next to the clock) gets a dot: green connected, amber connecting, red error; plain logo when off.
 - Tooltip: state, time connected and server (it was cut off at Windows' 127-character limit).
@@ -121,7 +129,7 @@ What changed, and why it was probably failing before:
 - The server address must have an IPv4 address in TUN mode.
 
 ## TUN mode files
-`scripts\fetch-tun-deps.ps1` downloads `tun2socks.exe` and `wintun.dll` into `third_party\` (CMake copies them next to the exe; the build script and installer include them). Log: `%TEMP%\ajkvpn-tun2socks.log`.
+`scripts\build-hev-windows.ps1` builds `hev-socks5-tunnel.exe` and `scripts\fetch-tun-deps.ps1` downloads `tun2socks.exe` (fallback) and `wintun.dll` into `third_party\` (CMake copies them next to the exe; the build script and installer include them). Log: `%TEMP%\ajkvpn-tun2socks.log`.
 
 ## Build locally
 Install Visual Studio 2022 or newer (C++), Qt 6.5.3 (MSVC 2019 64-bit; Qt 6.6+ needs Windows 10+, see below), OpenSSL 3 or 4 (64-bit, full installer), Inno Setup 6 (optional), then, from any terminal:

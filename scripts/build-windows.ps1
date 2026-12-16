@@ -27,7 +27,10 @@ function Check($what) { if ($LASTEXITCODE -ne 0) { throw "$what failed (exit cod
 if (-not (Test-Path "$QtDir\bin\windeployqt.exe")) { throw "Qt not found: $QtDir\bin\windeployqt.exe" }
 if (-not (Test-Path "$OpenSSLDir\include\openssl")) { throw "OpenSSL not found: $OpenSSLDir (need the full installer with include\openssl)" }
 
-& "$PSScriptRoot\fetch-tun-deps.ps1"      # tun2socks.exe + wintun.dll for TUN mode
+& "$PSScriptRoot\fetch-tun-deps.ps1"      # tun2socks.exe (fallback engine) + wintun.dll for TUN mode
+# hev-socks5-tunnel.exe (the TUN packet engine), in its own PowerShell so its Visual Studio / LLVM environment does not reach the Qt build
+& (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\build-hev-windows.ps1"
+if ($LASTEXITCODE -ne 0) { throw "hev-socks5-tunnel build failed (exit $LASTEXITCODE). Read the first error above." }
 
 $bd = if ($Tag) { "build-$Tag" } else { "build" }
 Remove-Item $bd -Recurse -Force -ErrorAction SilentlyContinue
@@ -49,11 +52,12 @@ if (-not $exe) { throw "AJKVPN.exe was not produced" }
 
 $sfx = if ($Tag) { "-$Tag" } else { "" }
 $dist = Join-Path $root "dist\AJKVPN$sfx"
-Stop-Process -Name AJKVPN, tun2socks -Force -ErrorAction SilentlyContinue   # a running copy locks the DLLs in dist\
+Stop-Process -Name AJKVPN, tun2socks, hev-socks5-tunnel -Force -ErrorAction SilentlyContinue   # a running copy locks the DLLs in dist\
 Start-Sleep -Milliseconds 800
 if (Test-Path $dist) { Remove-Item $dist -Recurse -Force }
 New-Item -ItemType Directory -Path $dist | Out-Null
 Copy-Item $exe.FullName $dist
+Copy-Item "third_party\hev-socks5-tunnel.exe" $dist
 Copy-Item "third_party\tun2socks.exe" $dist
 Copy-Item "third_party\wintun.dll" $dist
 & "$QtDir\bin\windeployqt.exe" --release --no-translations --no-system-d3d-compiler --no-opengl-sw "$dist\AJKVPN.exe"
