@@ -33,7 +33,7 @@ static void allowTaskbarMessages() {
 
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
-    app.setApplicationName("AJKVPN"); app.setOrganizationName("AJKVPN"); app.setApplicationVersion("1.3.6");
+    app.setApplicationName("AJKVPN"); app.setOrganizationName("AJKVPN"); app.setApplicationVersion("1.3.7");
     app.setQuitOnLastWindowClosed(false);
     QFont f = app.font(); f.setPointSizeF(10); app.setFont(f);
 

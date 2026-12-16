@@ -10,6 +10,8 @@ bool TunSession::start(std::shared_ptr<ajk::Client>, int, const std::string&, st
 bool TunSession::startWith(bool, std::shared_ptr<ajk::Client>, int, const std::string&, std::string& err) { err = "TUN mode is only available on Windows"; return false; }
 void TunSession::stop() {}
 void TunSession::refreshRoutes() {}
+bool TunSession::engineRunning(std::string&) { return true; }
+bool TunSession::routesPresent() { return true; }
 bool TunSession::isAdmin() { return false; }
 bool TunSession::relaunchAsAdmin(const std::string&) { return false; }
 bool TunSession::filesPresent(const std::string&, std::string& missing) { missing = "Windows"; return false; }
@@ -484,6 +486,30 @@ void TunSession::refreshRoutes() {
         if (!bestRealRoute(ip, d.tunLuid, best)) continue;            // offline right now: the next change will try again
         if (addRoute(best.InterfaceLuid, best.InterfaceIndex, v4(ip.c_str()), 32, best.NextHop, 1, made, e)) { d.routes.push_back(made); d.bypassRows.push_back(made); }
     }
+}
+
+bool TunSession::engineRunning(std::string& log) {
+    if (!d_ || !d_->run || !d_->proc) return true;
+    if (WaitForSingleObject(d_->proc, 0) != WAIT_OBJECT_0) return true;
+    DWORD code = 0; GetExitCodeProcess(d_->proc, &code);
+    log = "exit code " + std::to_string(code) + ": " + tailOf(d_->logPath, 300);
+    return false;
+}
+
+bool TunSession::routesPresent() {
+    if (!d_ || !d_->run) return true;
+    Impl& d = *d_;
+    std::unique_lock<std::mutex> g(d.routeMu, std::try_to_lock);
+    if (!g.owns_lock()) return true;                                  // being re-made right now
+    if (d.bypassRows.size() < d.bypassIps.size()) return false;       // one could not be made last time (offline)
+    for (const auto& made : d.bypassRows) {
+        MIB_IPFORWARD_ROW2 r; InitializeIpForwardEntry(&r);
+        r.InterfaceLuid = made.InterfaceLuid; r.InterfaceIndex = made.InterfaceIndex;
+        r.DestinationPrefix = made.DestinationPrefix; r.NextHop = made.NextHop;
+        DWORD e = GetIpForwardEntry2(&r);
+        if (e == ERROR_NOT_FOUND || e == ERROR_FILE_NOT_FOUND) return false;
+    }
+    return true;
 }
 
 void TunSession::stop() {

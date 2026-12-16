@@ -5,6 +5,7 @@
 #include "tunmode.h"
 #include <QElapsedTimer>
 #include <QHash>
+#include <QList>
 #include <QSet>
 #include <QStringList>
 #include <QObject>
@@ -54,6 +55,8 @@ private:
     QString netSig_, pendSig_;                   // current network / a new one seen but not yet confirmed
     int pendN_ = 0;
     qint64 lastNetReset_ = 0;
+    QList<qint64> engineRestarts_;               // when the packet engine had to be started again
+    bool checkTun(bool online);                  // false: the session is being rebuilt
     static QString networkSignature();
     static void logNet(const QString& line);
     void networkChanged();

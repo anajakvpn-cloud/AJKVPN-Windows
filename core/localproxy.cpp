@@ -1,7 +1,10 @@
 #include "localproxy.h"
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <map>
+#include <vector>
 
 namespace ajk {
 
@@ -83,10 +86,18 @@ static bool readN(ISock& s, uint8_t* b, size_t n) { return s.readFully(b, n); }
 
 namespace {
 int64_t nowMs() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+// One UDP destination. Its packets are sent by its own thread: a flow whose tunnel is slow, stuck or still connecting can
+// never hold up the others (before, one thread sent for all: a page's dead flow froze the game's packets too).
 struct Flow {
-    std::mutex m; TunnelPtr t; std::vector<Bytes> pending; std::atomic<bool> dead{false}; std::thread th;
+    std::mutex m; std::condition_variable cv; TunnelPtr t; std::deque<Bytes> q;
+    std::atomic<bool> dead{false}, done{false}; std::thread th;
     std::atomic<int64_t> last{nowMs()};                         // last packet either way (idle flows are closed)
-    void stop() { { std::lock_guard<std::mutex> g(m); dead = true; if (t) t->close(); } if (th.joinable()) th.join(); }
+    void push(Bytes&& d) {                                      // full queue: the oldest goes, a late game packet is worthless
+        { std::lock_guard<std::mutex> g(m); if (q.size() >= 256) q.pop_front(); q.push_back(std::move(d)); }
+        last = nowMs(); cv.notify_one();
+    }
+    void end() { { std::lock_guard<std::mutex> g(m); dead = true; } cv.notify_all(); }   // returns at once; the flow's threads close the tunnel
+    void kill() { end(); TunnelPtr x; { std::lock_guard<std::mutex> g(m); x = t; } if (x) x->close(); if (th.joinable()) th.join(); }
 };
 }
 
@@ -102,14 +113,20 @@ void LocalProxy::udpAssociate(SockPtr c) {
         std::map<Bytes, std::shared_ptr<Flow>> flows;          // key = SOCKS5 UDP header (one per destination)
         Bytes buf(65536);
         long n;
+        std::vector<std::shared_ptr<Flow>> ended;              // closed flows whose threads are still finishing: never waited for here
+        auto drop = [&ended](const std::shared_ptr<Flow>& f) { f->end(); ended.push_back(f); };
         int64_t sweep = nowMs();
         while (running_ && (n = u->recv(buf.data(), buf.size(), 500)) >= 0) {
             // every 5 s: drop finished flows and ones idle for 3 min (a game keeps its flow busy; a closed page does not)
             if (nowMs() - sweep > 5000) {
                 sweep = nowMs();
                 for (auto it = flows.begin(); it != flows.end();) {
-                    if (it->second->dead || sweep - it->second->last > 180000) { it->second->stop(); it = flows.erase(it); }
+                    if (it->second->dead || sweep - it->second->last > 180000) { drop(it->second); it = flows.erase(it); }
                     else ++it;
+                }
+                for (size_t i = 0; i < ended.size();) {
+                    if (ended[i]->done) { ended[i]->th.join(); ended[i] = ended.back(); ended.pop_back(); }
+                    else i++;
                 }
             }
             if (n == 0) continue;                              // recv timeout tick
@@ -128,41 +145,52 @@ void LocalProxy::udpAssociate(SockPtr c) {
             else continue;                                     // IPv6 is not tunnelled
             Bytes key(buf.begin(), buf.begin() + off), data(buf.begin() + off, buf.begin() + n);
             auto it = flows.find(key);
-            if (it != flows.end() && it->second->dead) { it->second->stop(); flows.erase(it); it = flows.end(); }
-            if (it == flows.end()) {
-                if (flows.size() >= 512) continue;
-                auto f = std::make_shared<Flow>();
-                f->pending.push_back(data);
-                flows[key] = f;
-                f->th = std::thread([this, u, f, key, host, dport] {
-                    try {
-                        TunnelPtr t = client_->openUdp(host, dport);
-                        {
-                            std::lock_guard<std::mutex> g(f->m);
-                            if (f->dead) { t->close(); return; }
-                            f->t = t;
-                            for (auto& d : f->pending) { t->send(d.data(), d.size()); up_ += d.size(); }
-                            f->last = nowMs();
-                            f->pending.clear();
-                        }
-                        Bytes in;
-                        while (t->recv(in)) {
-                            Bytes out(key);
-                            out.insert(out.end(), in.begin(), in.end());
-                            u->send(out.data(), out.size()); down_ += in.size();
-                            f->last = nowMs();
-                        }
-                    } catch (const std::exception& e) { if (!f->dead && onError) onError(e.what()); }
-                    f->dead = true;
-                });
-                continue;
-            }
-            auto& f = it->second;
-            std::lock_guard<std::mutex> g(f->m);
-            if (!f->t) { if (f->pending.size() < 32) f->pending.push_back(data); continue; }
-            try { f->t->send(data.data(), data.size()); up_ += data.size(); f->last = nowMs(); } catch (...) { f->dead = true; f->t->close(); }
+            if (it != flows.end() && it->second->dead) { drop(it->second); flows.erase(it); it = flows.end(); }
+            if (it != flows.end()) { it->second->push(std::move(data)); continue; }
+            if (flows.size() >= 512 || ended.size() >= 512) continue;
+            auto f = std::make_shared<Flow>();
+            f->push(std::move(data));
+            flows[key] = f;
+            f->th = std::thread([this, u, f, key, host, dport] {
+                TunnelPtr t; std::thread tx;
+                try {
+                    t = client_->openUdp(host, dport);
+                    { std::lock_guard<std::mutex> g(f->m); f->t = t; }
+                    { std::lock_guard<std::mutex> g(liveMu_); live_.insert(t); }        // a network change resets UDP flows too
+                    tx = std::thread([this, f, t] {
+                        try {
+                            while (true) {
+                                Bytes d;
+                                {
+                                    std::unique_lock<std::mutex> g(f->m);
+                                    f->cv.wait(g, [&] { return f->dead || !f->q.empty(); });
+                                    if (f->dead) break;
+                                    d = std::move(f->q.front()); f->q.pop_front();
+                                }
+                                t->send(d.data(), d.size()); up_ += d.size();
+                            }
+                        } catch (...) {}
+                        f->end(); t->close();                                           // wakes the receive loop below
+                    });
+                    Bytes in;
+                    while (t->recv(in)) {
+                        Bytes out(key);
+                        out.insert(out.end(), in.begin(), in.end());
+                        u->send(out.data(), out.size()); down_ += in.size();
+                        f->last = nowMs();
+                    }
+                } catch (const std::exception& e) { if (!f->dead && onError) onError(e.what()); }
+                f->end();
+                if (t) t->close();
+                if (tx.joinable()) tx.join();
+                if (t) { std::lock_guard<std::mutex> g(liveMu_); live_.erase(t); }
+                { std::lock_guard<std::mutex> g(f->m); f->t.reset(); }
+                f->done = true;
+            });
         }
-        for (auto& kv : flows) kv.second->stop();
+        for (auto& kv : flows) ended.push_back(kv.second);
+        for (auto& f : ended) f->end();
+        for (auto& f : ended) f->kill();
     });
     uint8_t b;
     while (c->read(&b, 1) > 0) {}                              // association lives as long as this TCP connection

@@ -19,6 +19,9 @@ public:
     // The PC moved to another network: re-create the server's bypass routes through the CURRENT real gateway / adapter.
     // Before, they stayed on the old one, so the tunnel's own traffic had no way out until the user reconnected.
     void refreshRoutes();
+    // Checked every few seconds while connected (cheap, no waiting):
+    bool engineRunning(std::string& log);   // false: the packet engine stopped by itself, log = the end of its log
+    bool routesPresent();                   // false: Windows dropped a server bypass route (Wi-Fi / adapter reset) -> refreshRoutes()
     static bool isAdmin();
     static bool relaunchAsAdmin(const std::string& args = "--elevated --connect");   // UAC prompt; true if the elevated copy was started
     static bool filesPresent(const std::string& exeDir, std::string& missing);

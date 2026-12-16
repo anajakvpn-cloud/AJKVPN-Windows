@@ -104,3 +104,12 @@ jobs:
           python3 mock_server.py 18080 > /tmp/mock.log 2>&1 &
           sleep 2
           ./udp_test "ajk://test-secret@127.0.0.1:18080?type=ws&security=none&path=%2Fajk"
+          # a long game session must stay ONE server session although the server / CDN limits requests per connection
+          g++ -std=c++17 -O2 -pthread -DAJK_WITH_TLS -I../core -o game_test game_test.cpp ../core/*.cpp -lssl -lcrypto
+          python3 xhttp_limit_front.py 18081 18080 300 > /tmp/front.log 2>&1 &
+          go build -o h2_limit_server h2_limit_server.go
+          ./h2_limit_server 9443 1000 > /tmp/h2.log 2>&1 &
+          ./h2_limit_server 9444 150 drop > /tmp/h2drop.log 2>&1 &
+          sleep 2
+          ./game_test "ajk://test-secret@127.0.0.1:18081?type=xhttp&security=none&path=%2Fx" 1500 200 local
+          for p in 9443 9444; do ./game_test "ajk://11111111-2222-3333-4444-555555555555@127.0.0.1:$p?type=v2ray&proto=vless&net=xhttp&security=tls&insecure=1&path=%2Fx" 4000 400; done

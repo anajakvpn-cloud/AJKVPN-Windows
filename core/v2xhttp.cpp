@@ -1,6 +1,8 @@
 // Xray XHTTP client for VLESS / VMess ("v2ray" type, net=xhttp). Port of core/V2XhttpStream.java of the Android app.
 //   TLS   : HTTP/2 packet-up. GET {path}{sid} is the download, every upload packet is one POST {path}{sid}/{seq} (ALPN h2 needed).
 //   plain : HTTP/1.1 stream-one. One chunked POST carries the upload, its chunked / raw response is the download.
+//   Uploads move to a fresh connection before a server / CDN request limit is reached (one game packet = one POST, nginx closes
+//   a connection after 1000 requests): the session id ties them together, so the tunnel and the server's UDP port stay the same.
 // Presented as an ISock so the VLESS / VMess code (raw.h, vmess.h) runs on it like on TCP / WS / gRPC.
 #include "net.h"
 #include "stream.h"
@@ -11,9 +13,10 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <mutex>
-#include <set>
 #include <thread>
+#include <vector>
 
 namespace ajk {
 namespace {
@@ -80,19 +83,16 @@ public:
             if (p.isTls()) {
                 SockPtr s = tlsWrap(raw, p.serverName(), p.insecure, err, true);
                 if (!s) throw IoError(err);
-                x->s_ = s; x->h2_ = true;
+                x->s_ = s; x->h2_ = true; x->p_ = p;
+                auto c = std::make_shared<Conn>(); c->s = s; c->down = true; x->up_ = c; x->conns_.push_back(c);
                 x->path_ = path; x->query_ = query; x->sid_ = randomUuid();
                 x->authority_ = p.hostHeader(); if (p.port != 443) x->authority_ += ":" + std::to_string(p.port);
-                Bytes out; const char* preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-                out.insert(out.end(), preface, preface + 24);
-                const uint8_t st[] = {0, 2, 0, 0, 0, 0, 0, 4, 0, 0x40, 0, 0};          // ENABLE_PUSH=0, INITIAL_WINDOW_SIZE=4MB
-                h2frame(out, 4, 0, 0, st, sizeof st);
-                const uint8_t wu[] = {0, 0x40, 0, 0};                                   // connection window +4MB
-                h2frame(out, 8, 0, 0, wu, 4);
+                Bytes out = preface();
                 Bytes hd = x->headers("GET", path + x->sid_ + query, nullptr, -1);
                 h2frame(out, 1, 0x5, 1, hd.data(), hd.size());                          // END_HEADERS | END_STREAM
                 if (!x->s_->writeAll(out.data(), out.size())) throw IoError("xhttp: connection closed");
-                x->startReader();
+                x->startReader(c);
+                x->startUploader();
                 // Xray starts uploading only after the download request got its response headers
                 std::unique_lock<std::mutex> l(x->m_);
                 bool got = x->cv_.wait_for(l, std::chrono::seconds(15), [&] { return x->getStatus_ >= 0 || !x->err_.empty() || x->eof_; });
@@ -112,7 +112,7 @@ public:
                 if (status.find(" 200") == std::string::npos) throw IoError("xhttp refused: " + status);
                 std::string low = head; for (auto& c : low) c = (char)tolower((unsigned char)c);
                 x->chunked_ = low.find("transfer-encoding: chunked") != std::string::npos;
-                x->startReader();
+                x->startReader(nullptr);
             }
         } catch (...) { x->close(); throw; }
         return x;
@@ -140,7 +140,13 @@ public:
         if (closed_ || (eof_ && !err_.empty())) return false;
         if (!n) return true;
         try {
-            if (h2_) { for (size_t pos = 0; pos < n;) { size_t c = std::min<size_t>(32768, n - pos); if (!postPacket(d + pos, c)) return false; pos += c; } return true; }
+            if (h2_) {                                                  // queued: the uploader thread sends it at once, or merged if all slots are busy
+                std::unique_lock<std::mutex> l(fcm_);
+                if (!fc_.wait_for(l, std::chrono::seconds(30), [&] { return stopped() || outq_.size() < MAX_QUEUED; }) || stopped()) return false;
+                outq_.insert(outq_.end(), d, d + n);
+                l.unlock(); fc_.notify_all();
+                return true;
+            }
             char hex[24]; snprintf(hex, sizeof hex, "%zx\r\n", n);
             Bytes f(hex, hex + strlen(hex)); f.insert(f.end(), d, d + n); f.push_back('\r'); f.push_back('\n');
             std::lock_guard<std::mutex> l(w_);
@@ -150,10 +156,18 @@ public:
     void shutdownWrite() override {}
     void setReadTimeout(int ms) override { timeoutMs_ = ms; }
     void close() override {
+        if (h2_ && !closed_) {                                          // what was written just before goes out first
+            std::unique_lock<std::mutex> l(fcm_);
+            if (!outq_.empty()) fc_.wait_for(l, std::chrono::milliseconds(300), [&] { return stopped() || outq_.empty(); });
+        }
         bool exp = false;
         if (!closed_.compare_exchange_strong(exp, true)) return;
-        if (!h2_ && s_) { std::lock_guard<std::mutex> l(w_); const char* e = "0\r\n\r\n"; s_->writeAll((const uint8_t*)e, 5); }
+        // never wait for a writer that is stuck on a dead path: closing the socket is what frees it
+        if (!h2_ && s_ && w_.try_lock()) { const char* e = "0\r\n\r\n"; s_->writeAll((const uint8_t*)e, 5); w_.unlock(); }
         if (s_) s_->close();
+        std::vector<ConnPtr> all;
+        { std::lock_guard<std::mutex> l(fcm_); all = conns_; }
+        for (auto& c : all) c->s->close();
         { std::lock_guard<std::mutex> l(m_); eof_ = true; }
         cv_.notify_all(); fc_.notify_all();
     }
@@ -168,11 +182,36 @@ private:
     bool eof_ = false; std::string err_; int getStatus_ = -1;
     std::atomic<bool> closed_{false};
     std::atomic<int> timeoutMs_{0};
-    // HTTP/2 send state (fcm_)
-    long long connSendWindow_ = 65535; int maxInflight_ = 16;
-    std::set<uint32_t> inflight_; uint32_t nextStream_ = 3; uint64_t seq_ = 0;
-    // receive window bookkeeping (reader thread only)
-    long long pendingConn_ = 0, pendingStrm_ = 0;
+    // HTTP/2. One connection carries the download (GET) and the first uploads, later uploads use their own connections.
+    struct Packet { uint64_t seq = 0; Bytes d; int tries = 0; };
+    struct Conn {
+        SockPtr s; bool down = false;                                   // down: this one carries the download
+        std::mutex w;                                                   // one frame group at a time
+        // below: guarded by fcm_
+        long long window = 65535; int maxInflight = 16, requests = 0;
+        uint32_t nextStream = 3; std::map<uint32_t, Packet> inflight;
+        bool away = false, dead = false;                                // GOAWAY received / connection gone
+        bool usable() const { return !away && !dead && requests < HARD_LIMIT; }
+    };
+    using ConnPtr = std::shared_ptr<Conn>;
+    static constexpr int SOFT_LIMIT = 500, HARD_LIMIT = 900;            // requests: prepare the next connection / stop using this one
+    static constexpr size_t MAX_QUEUED = 262144, MAX_POST = 32768;
+    Profile p_;
+    ConnPtr up_, spare_; std::vector<ConnPtr> conns_;
+    std::deque<Packet> retry_; Bytes outq_; uint64_t seq_ = 0;
+    bool dialing_ = false; int dialFails_ = 0;
+    std::atomic<bool> failed_{false};
+
+    bool stopped() const { return closed_ || failed_; }
+    static Bytes preface() {
+        Bytes out; const char* pre = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+        out.insert(out.end(), pre, pre + 24);
+        const uint8_t st[] = {0, 2, 0, 0, 0, 0, 0, 4, 0, 0x40, 0, 0};                  // ENABLE_PUSH=0, INITIAL_WINDOW_SIZE=4MB
+        h2frame(out, 4, 0, 0, st, sizeof st);
+        const uint8_t wu[] = {0, 0x40, 0, 0};                                           // connection window +4MB
+        h2frame(out, 8, 0, 0, wu, 4);
+        return out;
+    }
 
     Bytes headers(const std::string& method, const std::string& pathq, const char* contentType, long len) {
         Bytes b;
@@ -186,60 +225,113 @@ private:
         return b;
     }
 
-    // One upload packet = one POST {path}{sid}/{seq}; packets go out in order, answers are not awaited.
-    bool postPacket(const uint8_t* d, size_t len) {
-        auto end = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-        uint32_t sid; uint64_t seq;
-        {
-            std::unique_lock<std::mutex> l(fcm_);
-            while ((int)inflight_.size() >= maxInflight_ || connSendWindow_ < (long long)len) {
-                if (closed_ || !err_.empty()) return false;
-                if (fc_.wait_until(l, end) == std::cv_status::timeout) throw IoError("xhttp upload stall");
-            }
-            sid = nextStream_; nextStream_ += 2; seq = seq_++;
-            connSendWindow_ -= (long long)len;
-            inflight_.insert(sid);
-            // the frames of one POST go out together and in sequence order: hold the write lock before releasing the window lock
-            w_.lock();
-        }
-        Bytes out;
-        Bytes hd = headers("POST", path_ + sid_ + "/" + std::to_string(seq) + query_, "application/octet-stream", (long)len);
-        h2frame(out, 1, 0x4, sid, hd.data(), hd.size());
-        for (size_t pos = 0; pos < len;) { size_t c = std::min<size_t>(16384, len - pos); h2frame(out, 0, pos + c >= len ? 1 : 0, sid, d + pos, c); pos += c; }
-        bool ok = s_->writeAll(out.data(), out.size());
-        w_.unlock();
-        return ok;
+    // One upload packet = one POST {path}{sid}/{seq}, answers are not awaited. While every slot is busy new data is merged
+    // into the next packet, so a game on a slow link sends fewer, larger POSTs instead of waiting in line.
+    void startUploader() {
+        auto self = std::static_pointer_cast<V2Xhttp>(shared_from_this());
+        std::thread([self] { try { self->uploadLoop(); } catch (const std::exception& e) { self->failWith(e.what()); } }).detach();
     }
-    void sendRaw(const Bytes& f) { std::lock_guard<std::mutex> l(w_); if (!closed_) s_->writeAll(f.data(), f.size()); }
-    void release(uint32_t sid) { std::lock_guard<std::mutex> l(fcm_); inflight_.erase(sid); fc_.notify_all(); }
+    void uploadLoop() {
+        while (true) {
+            ConnPtr c; Packet k; uint32_t sid = 0;
+            {
+                std::unique_lock<std::mutex> l(fcm_);
+                fc_.wait(l, [&] { return stopped() || !outq_.empty() || !retry_.empty(); });
+                if (stopped()) return;
+                size_t len = 0;
+                const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+                while (true) {
+                    if (stopped()) return;
+                    len = retry_.empty() ? std::min(outq_.size(), MAX_POST) : retry_.front().d.size();   // may change while waiting
+                    if (spare_ && spare_->dead) spare_.reset();
+                    if (!up_->usable() || up_->requests >= SOFT_LIMIT) {
+                        if (spare_) { ConnPtr old = up_; up_ = spare_; spare_.reset(); retire(old); }
+                        else dialSpare();
+                    }
+                    if (up_->usable() && (int)up_->inflight.size() < up_->maxInflight && up_->window >= (long long)len) break;
+                    if (fc_.wait_until(l, end) == std::cv_status::timeout) throw IoError("xhttp upload stall");
+                }
+                if (!retry_.empty()) { k = std::move(retry_.front()); retry_.pop_front(); }
+                else { k.seq = seq_++; k.d.assign(outq_.begin(), outq_.begin() + (long)len); outq_.erase(outq_.begin(), outq_.begin() + (long)len); }
+                k.tries++;
+                c = up_; sid = c->nextStream; c->nextStream += 2; c->requests++; c->window -= (long long)len;
+                c->inflight[sid] = k;
+            }
+            fc_.notify_all();                                                                    // room in outq_
+            Bytes out, hd = headers("POST", path_ + sid_ + "/" + std::to_string(k.seq) + query_, "application/octet-stream", (long)k.d.size());
+            h2frame(out, 1, 0x4, sid, hd.data(), hd.size());
+            for (size_t pos = 0; pos < k.d.size();) { size_t n = std::min<size_t>(16384, k.d.size() - pos); h2frame(out, 0, pos + n >= k.d.size() ? 1 : 0, sid, k.d.data() + pos, n); pos += n; }
+            bool ok; { std::lock_guard<std::mutex> l(c->w); ok = c->s->writeAll(out.data(), out.size()); }
+            if (!ok) c->s->close();                                                              // its reader ends and hands the packets back
+        }
+    }
+    // caller holds fcm_. An upload connection that is not used any more closes after its last answer.
+    void retire(const ConnPtr& c) { if (!c->down && c != up_ && c != spare_ && c->inflight.empty()) c->s->close(); }
+    // caller holds fcm_. The next upload connection is opened in the background: packets keep flowing on the current one meanwhile.
+    void dialSpare() {
+        if (dialing_) return;
+        dialing_ = true;
+        auto self = std::static_pointer_cast<V2Xhttp>(shared_from_this());
+        const int wait = dialFails_ ? 500 : 0;
+        std::thread([self, wait] {
+            if (wait) std::this_thread::sleep_for(std::chrono::milliseconds(wait));
+            std::string err; SockPtr s;
+            if (!self->stopped()) s = tcpConnect(self->p_.address, self->p_.port, 8000, err);
+            if (s) s = tlsWrap(s, self->p_.serverName(), self->p_.insecure, err, true);
+            Bytes pre = preface();
+            if (s && !s->writeAll(pre.data(), pre.size())) { s->close(); s.reset(); }
+            ConnPtr c;
+            {
+                std::lock_guard<std::mutex> l(self->fcm_);
+                self->dialing_ = false;
+                if (s && !self->stopped()) { c = std::make_shared<Conn>(); c->s = s; c->nextStream = 1; self->spare_ = c; self->conns_.push_back(c); self->dialFails_ = 0; }
+                else { if (s) s->close(); self->dialFails_++; }
+            }
+            if (c) self->startReader(c);
+            self->fc_.notify_all();
+        }).detach();
+    }
+    // caller holds fcm_. Packets the server did not take (GOAWAY, connection lost) are sent again in order; a packet that did
+    // arrive is recognised by its number and dropped by the server.
+    void handBack(const ConnPtr& c, uint32_t above) {
+        for (auto it = c->inflight.upper_bound(above); it != c->inflight.end(); it = c->inflight.erase(it)) {
+            if (it->second.tries >= 4) throw IoError("xhttp upload refused");
+            auto at = std::find_if(retry_.begin(), retry_.end(), [&](const Packet& x) { return x.seq > it->second.seq; });
+            retry_.insert(at, std::move(it->second));
+        }
+    }
+    void sendRaw(const ConnPtr& c, const Bytes& f) { std::lock_guard<std::mutex> l(c->w); if (!closed_) c->s->writeAll(f.data(), f.size()); }
+    void release(const ConnPtr& c, uint32_t sid) { { std::lock_guard<std::mutex> l(fcm_); c->inflight.erase(sid); retire(c); } fc_.notify_all(); }
     void failWith(const std::string& why) {
         { std::lock_guard<std::mutex> l(m_); if (err_.empty() && !closed_) err_ = why; eof_ = true; }
+        { std::lock_guard<std::mutex> l(fcm_); failed_ = true; }
         cv_.notify_all(); fc_.notify_all();
     }
     void deliver(Bytes&& d) { { std::lock_guard<std::mutex> l(m_); inbox_.push_back(std::move(d)); } cv_.notify_all(); }
     void finishDown() { { std::lock_guard<std::mutex> l(m_); eof_ = true; } cv_.notify_all(); fc_.notify_all(); }
-    void startReader() {
-        auto self = shared_from_this();
-        std::thread([self] { if (self->h2_) self->readLoopH2(); else self->readLoopH1(); }).detach();
+    void startReader(ConnPtr c) {
+        auto self = std::static_pointer_cast<V2Xhttp>(shared_from_this());
+        std::thread([self, c] { if (c) self->readLoopH2(c); else self->readLoopH1(); }).detach();
     }
 
-    void windowUpdate(uint32_t sid, long long inc) { Bytes f; Bytes p; be32(p, (uint32_t)inc); h2frame(f, 8, 0, sid, p.data(), 4); sendRaw(f); }
-    void flushWindows(bool force) {
-        if (pendingConn_ >= 262144 || (force && pendingConn_ > 0)) { windowUpdate(0, pendingConn_); pendingConn_ = 0; }
-        if (pendingStrm_ >= 262144 || (force && pendingStrm_ > 0)) { windowUpdate(1, pendingStrm_); pendingStrm_ = 0; }
-    }
+    void windowUpdate(const ConnPtr& c, uint32_t sid, long long inc) { Bytes f; Bytes p; be32(p, (uint32_t)inc); h2frame(f, 8, 0, sid, p.data(), 4); sendRaw(c, f); }
 
-    void readLoopH2() {
+    void readLoopH2(ConnPtr c) {
         try {
-            long long peerInit = 65535;
+            long long pendingConn = 0, pendingStrm = 0;          // received, not yet given back as window
+            auto flushWindows = [&](bool force) {
+                if (pendingConn >= 262144 || (force && pendingConn > 0)) { windowUpdate(c, 0, pendingConn); pendingConn = 0; }
+                if (pendingStrm >= 262144 || (force && pendingStrm > 0)) { windowUpdate(c, 1, pendingStrm); pendingStrm = 0; }
+            };
             while (!closed_) {
                 uint8_t h[9];
-                if (!s_->readFully(h, 9)) break;
+                if (!c->s->readFully(h, 9)) break;
                 size_t len = (size_t)h[0] << 16 | (size_t)h[1] << 8 | h[2];
                 uint8_t type = h[3], flags = h[4]; uint32_t sid = rd32(h + 5) & 0x7fffffff;
+                const bool get = c->down && sid == 1;                                          // the download stream
                 if (len > (1u << 20)) throw IoError("xhttp: oversized frame");
                 Bytes pl(len);
-                if (len && !s_->readFully(pl.data(), len)) break;
+                if (len && !c->s->readFully(pl.data(), len)) break;
                 switch (type) {
                     case 0x0: {                                                                // DATA
                         if (len) {
@@ -247,12 +339,12 @@ private:
                             if (flags & 0x8) { if (!len) break; pad = pl[0]; off = 1; }
                             if (off + pad > len) throw IoError("xhttp: bad padding");
                             size_t dl = len - off - pad;
-                            pendingConn_ += (long long)len;
-                            if (sid == 1) { if (dl) deliver(Bytes(pl.begin() + (long)off, pl.begin() + (long)(off + dl))); pendingStrm_ += (long long)len; }
+                            pendingConn += (long long)len;
+                            if (get) { if (dl) deliver(Bytes(pl.begin() + (long)off, pl.begin() + (long)(off + dl))); pendingStrm += (long long)len; }
                             flushWindows(false);
                         }
-                        if (sid == 1) { if (flags & 1) { flushWindows(true); finishDown(); return; } }
-                        else if (flags & 1) release(sid);
+                        if (get) { if (flags & 1) { flushWindows(true); finishDown(); return; } }
+                        else if (flags & 1) release(c, sid);
                         break;
                     }
                     case 0x1: {                                                                // HEADERS
@@ -260,13 +352,13 @@ private:
                         if ((flags & 0x8) && len > 0) { end -= pl[0]; off = 1; }
                         if (flags & 0x20) off += 5;
                         int st = statusOf(pl.data(), off, end);
-                        if (sid == 1) {
+                        if (get) {
                             { std::lock_guard<std::mutex> l(m_); if (getStatus_ < 0) getStatus_ = st > 0 ? st : 0; }
                             cv_.notify_all();
                             if (flags & 1) { finishDown(); return; }
                         } else {
                             if (st > 0 && st != 200) throw IoError("xhttp upload refused: HTTP " + std::to_string(st));
-                            if (flags & 1) release(sid);
+                            if (flags & 1) release(c, sid);
                         }
                         break;
                     }
@@ -274,24 +366,45 @@ private:
                         if (!(flags & 1)) {
                             for (size_t i = 0; i + 6 <= pl.size(); i += 6) {
                                 int id = pl[i] << 8 | pl[i + 1]; long long val = rd32(pl.data() + i + 2);
-                                if (id == 0x3) { std::lock_guard<std::mutex> l(fcm_); maxInflight_ = (int)std::max<long long>(1, std::min<long long>(16, val - 1)); fc_.notify_all(); }
-                                if (id == 0x4) { std::lock_guard<std::mutex> l(fcm_); (void)peerInit; peerInit = val; fc_.notify_all(); }
+                                if (id == 0x3) { std::lock_guard<std::mutex> l(fcm_); c->maxInflight = (int)std::max<long long>(1, std::min<long long>(16, val - (c->down ? 1 : 0))); fc_.notify_all(); }
                             }
-                            Bytes ack; h2frame(ack, 4, 1, 0, nullptr, 0); sendRaw(ack);
+                            Bytes ack; h2frame(ack, 4, 1, 0, nullptr, 0); sendRaw(c, ack);
                         }
                         break;
-                    case 0x6: if (!(flags & 1)) { Bytes f; h2frame(f, 6, 1, 0, pl.data(), pl.size()); sendRaw(f); } break;   // PING
-                    case 0x7: throw IoError("xhttp goaway");
-                    case 0x8: if (pl.size() >= 4) { long long inc = rd32(pl.data()) & 0x7fffffff; if (sid == 0) { std::lock_guard<std::mutex> l(fcm_); connSendWindow_ += inc; fc_.notify_all(); } } break;
+                    case 0x6: if (!(flags & 1)) { Bytes f; h2frame(f, 6, 1, 0, pl.data(), pl.size()); sendRaw(c, f); } break;   // PING
+                    case 0x7: {                                                                // GOAWAY: request limit / restart. Running streams
+                        std::lock_guard<std::mutex> l(fcm_);                                     // (the download too) go on, uploads move to a new connection.
+                        c->away = true;
+                        handBack(c, pl.size() >= 4 ? rd32(pl.data()) & 0x7fffffff : 0);
+                        if (c == up_ && !spare_) dialSpare();
+                        retire(c); fc_.notify_all();
+                        break;
+                    }
+                    case 0x8: if (pl.size() >= 4) { long long inc = rd32(pl.data()) & 0x7fffffff; if (sid == 0) { std::lock_guard<std::mutex> l(fcm_); c->window += inc; fc_.notify_all(); } } break;
                     case 0x3: {
                         uint32_t code = pl.size() >= 4 ? rd32(pl.data()) : 0xffffffffu;
-                        if (sid != 1 && code == 0) { release(sid); break; }
+                        if (!get && code == 0) { release(c, sid); break; }
+                        if (!get && code == 7) {                                               // REFUSED_STREAM: not processed, safe to send again
+                            std::lock_guard<std::mutex> l(fcm_);
+                            auto it = c->inflight.find(sid);
+                            if (it != c->inflight.end() && it->second.tries < 4) {
+                                Packet k = std::move(it->second); c->inflight.erase(it);
+                                retry_.insert(std::find_if(retry_.begin(), retry_.end(), [&](const Packet& x) { return x.seq > k.seq; }), std::move(k));
+                            }
+                            fc_.notify_all(); break;
+                        }
                         throw IoError("xhttp rst_stream " + std::to_string((int)code) + " on stream " + std::to_string(sid));
                     }
                     default: break;
                 }
             }
-            finishDown();
+            if (c->down) { finishDown(); return; }
+            // an upload connection ended (limit, idle timeout): its unanswered packets go out on the next one
+            std::lock_guard<std::mutex> l(fcm_);
+            c->dead = true; c->s->close();
+            conns_.erase(std::remove(conns_.begin(), conns_.end(), c), conns_.end());
+            if (!stopped()) handBack(c, 0);
+            fc_.notify_all();
         } catch (const std::exception& e) { failWith(e.what()); }
     }
 

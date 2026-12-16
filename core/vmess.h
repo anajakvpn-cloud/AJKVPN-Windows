@@ -44,8 +44,7 @@ public:
         size_t at = 0;
         do {
             size_t c = udp_ ? n : std::min<size_t>(n - at, 8192);
-            if (sent_ > 65535) throw IoError("VMess chunk limit reached");
-            Bytes part = gcm(true, key_, chunkIv(iv_, sent_++), Bytes(d + at, d + at + c), {});
+            Bytes part = gcm(true, key_, chunkIv(iv_, sent_++)  /* 16-bit counter wraps, as in V2Ray / Xray: a game passes 65536 packets in minutes */, Bytes(d + at, d + at + c), {});
             be(out, part.size(), 2); add(out, part);
             at += c;
         } while (at < n);

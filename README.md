@@ -37,6 +37,17 @@ dialogs = the phone's bottom sheets, card grid, tray icon).
 - Off: only DNS goes over UDP. Changing the switch while connected takes effect at once.
 - tests/udp_test.cpp: SOCKS5 UDP -> AJK UDP -> echo, and the switch (also run on GitHub; mock_server.py speaks AJK UDP).
 
+## 1.3.7 - games (Roblox) no longer disconnect after a few minutes
+- **XHTTP: the request limit of nginx / a CDN closed the tunnel.** Every game packet is one HTTP request and servers end a
+  connection after N requests (nginx: 1000). The app opened a new tunnel, so the game server saw another UDP port and dropped
+  the player ("no internet", error 277). Uploads now move to a fresh connection (opened in the background after 500 requests)
+  inside the same session; packets refused at the limit are sent again. AJK XHTTP follows `Connection: close` the same way.
+- UDP: every flow has its own send queue. A stuck or closing flow no longer holds up the game's packets.
+- VMess: the connection was closed after 65536 packets; the counter wraps now, as in V2Ray / Xray.
+- TUN mode: every 3 s the app checks that the packet engine runs (else it reconnects) and that the server's bypass route
+  exists (else it is made again). Both, and every reset, are written to `%TEMP%\ajkvpn-net.log`.
+- Tests: `tests/game_test.cpp` + `tests/h2_limit_server.go` (one session must survive the limits).
+
 ## 1.3.5 - hev-socks5-tunnel packet engine (TUN mode)
 - TUN mode now runs **hev-socks5-tunnel** (C + lwIP, MIT) instead of tun2socks: lower and steadier ping, less CPU per Mbps.
   MTU 8500, 4 MB Wintun ring, SOCKS5 pipeline (no local round trips per new connection), UDP through UDP ASSOCIATE with a

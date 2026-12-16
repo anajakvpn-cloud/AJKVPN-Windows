@@ -194,9 +194,17 @@ private:
             std::string err;
             SockPtr s = dial(false, err);
             if (!s) { fail(err.empty() ? "XHTTP: cannot connect" : err); finish(); return; }
-            BufReader r(s);
+            auto r = std::make_unique<BufReader>(s);
             unsigned long long seq = 0;
-            bool closing = false;
+            bool closing = false, lastOne = false;                   // lastOne: the server ends this connection after its answer
+            // nginx / a CDN closes a connection after N requests (nginx: 1000) and a game needs that many in a few minutes:
+            // go on over a new connection, the session id in the path keeps the tunnel (and the game's UDP port) the same
+            auto redial = [&]() -> bool {
+                s->close(); s = dial(false, err);
+                if (!s) return false;
+                r = std::make_unique<BufReader>(s); lastOne = false;
+                return true;
+            };
             while (!closing) {
                 Bytes data;
                 {
@@ -214,6 +222,7 @@ private:
                 std::string head = "POST " + base_ + "/" + sid_ + "/" + std::to_string(seq) + " HTTP/1.1\r\nHost: " + host_ +
                                    "\r\nContent-Type: application/octet-stream\r\nContent-Length: " + std::to_string(data.size()) + "\r\n\r\n";
                 Bytes req(head.begin(), head.end()); req.insert(req.end(), data.begin(), data.end());
+                if (lastOne && !redial()) { fail(err.empty() ? "XHTTP uplink: connection closed" : err); break; }
                 if (!s->writeAll(req.data(), req.size())) { fail("XHTTP uplink: connection closed"); break; }
                 seq++;
                 // answer: status line + headers (read with a 60 s patience), then drop the body
@@ -221,16 +230,17 @@ private:
                 s->setReadTimeout(60000);
                 bool ok = true;
                 while (true) {
-                    if (!r.readLine(line)) { ok = false; break; }
+                    if (!r->readLine(line)) { ok = false; break; }
                     if (first) { status = line; first = false; continue; }
                     if (line.empty()) break;
                     std::string low = line; for (auto& c : low) c = (char)tolower((unsigned char)c);
                     if (low.compare(0, 15, "content-length:") == 0) clen = atol(line.c_str() + 15);
+                    if (low.compare(0, 11, "connection:") == 0 && low.find("close") != std::string::npos) lastOne = true;
                 }
                 s->setReadTimeout(0);
                 if (!ok) { fail("XHTTP uplink: server did not answer"); break; }
                 if (status.find(" 200") == std::string::npos) { fail("XHTTP uplink refused: " + status); break; }
-                if (clen > 0 && !r.skip((size_t)clen)) { fail("XHTTP uplink: connection closed"); break; }
+                if (clen > 0 && !r->skip((size_t)clen)) { fail("XHTTP uplink: connection closed"); break; }
             }
         } catch (const std::exception& e) { fail(e.what()); }
         finish();

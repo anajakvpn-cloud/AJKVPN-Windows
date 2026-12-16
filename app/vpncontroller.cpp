@@ -59,6 +59,7 @@ VpnController::VpnController() {
                 wdSince_ = 0; networkChanged(); return;
             }
         }
+        if (!checkTun(!sig.isEmpty())) return;
         qint64 up = (qint64)bytesUp(), down = (qint64)bytesDown(), now = QDateTime::currentMSecsSinceEpoch();
         if (wdDown_ >= 0 && down == wdDown_ && up > wdUp_) {
             if (!wdSince_) { wdSince_ = now; wdUpAt_ = wdUp_; }
@@ -139,6 +140,35 @@ void VpnController::logNet(const QString& line) {
     if (f.size() > 256 * 1024) f.remove();
     if (!f.open(QIODevice::Append | QIODevice::Text)) return;
     QTextStream(&f) << QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss") << "  " << line << "\n";
+}
+
+// TUN mode: the packet engine must run and the server's bypass route must exist. Before, nobody looked: the app went on
+// showing "Connected" while the PC had no internet until the user reconnected.
+bool VpnController::checkTun(bool online) {
+    if (!tun_) return true;
+    std::string log;
+    if (!tun_->engineRunning(log)) {
+        const QString id = activeId_;
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        logNet("packet engine stopped, " + QString::fromStdString(log).simplified());
+        while (!engineRestarts_.isEmpty() && now - engineRestarts_.first() > 10 * 60 * 1000) engineRestarts_.removeFirst();
+        if (engineRestarts_.size() >= 5) {                                   // it keeps dying: say so instead of a loop
+            engineRestarts_.clear();
+            disconnectNow();
+            setState(Error, "The TUN packet engine keeps stopping. See %TEMP%\\ajkvpn-net.log");
+            return false;
+        }
+        engineRestarts_ << now;
+        emit message("The packet engine stopped - reconnecting");
+        connectTo(id);
+        return false;
+    }
+    if (online && !tun_->routesPresent()) {
+        logNet("the server's bypass route was missing: made again");
+        auto t = tun_;
+        std::thread([t] { t->refreshRoutes(); }).detach();                   // open connections go on over the restored route
+    }
+    return true;
 }
 
 void VpnController::networkChanged() {
